@@ -10,6 +10,7 @@ import {
   createContact,
   updateContact,
   deleteContact,
+  bulkDeleteContacts,
   getContactActivities,
   getContactDeals,
   getContactTasks,
@@ -352,5 +353,37 @@ router.get('/:id/tasks', getContactTasks);
  *         description: Contacts imported. Returns imported count, failed count, custom_columns and per-row errors.
  */
 router.post('/bulk-import', authorize('admin', 'sales_manager', 'sales_rep'), uploadCsv.single('file'), bulkImportContacts);
+
+/**
+ * @swagger
+ * /contacts/bulk-delete:
+ *   post:
+ *     summary: Delete many contacts at once
+ *     description: Up to 1000 IDs per request. IDs that are not contacts in your organization (for example, already deleted) are skipped and listed in not_found_ids rather than failing the request.
+ *     tags: [Contacts]
+ *     security:
+ *       - cookieAuth: []
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [ids]
+ *             properties:
+ *               ids:
+ *                 type: array
+ *                 maxItems: 1000
+ *                 items: { type: string }
+ *     responses:
+ *       200:
+ *         description: 'data: { deleted, deleted_ids, not_found_ids }'
+ *       400:
+ *         description: ids missing, empty, over 1000, or containing an invalid ID
+ *       403:
+ *         description: Admin or sales_manager access required
+ */
+router.post('/bulk-delete', authorize('admin', 'sales_manager'), bulkDeleteContacts);
 
 export default router;

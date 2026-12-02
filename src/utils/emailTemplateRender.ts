@@ -195,3 +195,32 @@ export const buildUnsubscribeUrl = (contactId: string): string | undefined => {
   const base = config.BACKEND_URL.replace(/\/+$/, '');
   return `${base}/api/v1/public/email/unsubscribe?token=${encodeURIComponent(createUnsubscribeToken(contactId))}`;
 };
+
+/**
+ * External recipients (not contacts) unsubscribe by address within an organization.
+ * The signed payload is `ext:<organizationId>:<email>`, which can never be mistaken
+ * for a contact id.
+ */
+const EXTERNAL_PREFIX = 'ext:';
+
+export const buildExternalUnsubscribeUrl = (organizationId: string, email: string): string | undefined =>
+  buildUnsubscribeUrl(`${EXTERNAL_PREFIX}${organizationId}:${email.toLowerCase()}`);
+
+export type UnsubscribeTarget =
+  | { type: 'contact'; contactId: string }
+  | { type: 'external'; organizationId: string; email: string };
+
+/** What a verified unsubscribe token points at, or null when it's malformed or forged */
+export const parseUnsubscribeToken = (token: string): UnsubscribeTarget | null => {
+  const payload = verifyUnsubscribeToken(token);
+  if (!payload) return null;
+  if (!payload.startsWith(EXTERNAL_PREFIX)) return { type: 'contact', contactId: payload };
+
+  const rest = payload.slice(EXTERNAL_PREFIX.length);
+  const separator = rest.indexOf(':');
+  if (separator <= 0) return null;
+  const organizationId = rest.slice(0, separator);
+  const email = rest.slice(separator + 1);
+  if (!email) return null;
+  return { type: 'external', organizationId, email };
+};

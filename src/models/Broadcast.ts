@@ -1,6 +1,7 @@
 /**
  * Broadcast model
- * A bulk email sent through Ensend to an audience of contacts.
+ * A bulk email sent through Ensend to an audience of contacts, plus any
+ * external addresses typed in by the user.
  * Delivered in batches of up to 250; the first batch creates an Ensend
  * broadcast whose ref (ensend_ref) every later batch is added to.
  * Recipients are snapshotted into BroadcastRecipient when the send starts,
@@ -18,6 +19,16 @@ export interface IBroadcastAudience {
   owner_ids?: mongoose.Types.ObjectId[];
   company_ids?: mongoose.Types.ObjectId[];
   contact_ids?: mongoose.Types.ObjectId[];
+  /**
+   * Addresses that aren't (necessarily) contacts in the CRM, sent to on top of the
+   * contact audience. An address that matches a contact is sent as that contact.
+   */
+  external_recipients?: IExternalRecipient[];
+}
+
+export interface IExternalRecipient {
+  email: string;
+  name?: string;
 }
 
 export interface IBroadcastStats {
@@ -74,7 +85,16 @@ const BroadcastSchema = new Schema<IBroadcast>(
           temperature: [{ type: String, enum: ['hot', 'warm', 'cold'] }],
           owner_ids: [{ type: Schema.Types.ObjectId, ref: 'User' }],
           company_ids: [{ type: Schema.Types.ObjectId, ref: 'Company' }],
-          contact_ids: [{ type: Schema.Types.ObjectId, ref: 'Contact' }]
+          contact_ids: [{ type: Schema.Types.ObjectId, ref: 'Contact' }],
+          external_recipients: [
+            new Schema<IExternalRecipient>(
+              {
+                email: { type: String, required: true, lowercase: true, trim: true },
+                name: { type: String, trim: true, maxlength: 200 }
+              },
+              { _id: false }
+            )
+          ]
         },
         { _id: false }
       ),

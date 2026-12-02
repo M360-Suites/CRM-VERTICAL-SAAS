@@ -357,6 +357,57 @@ export const deleteContact = async (req: AuthRequest, res: Response): Promise<vo
   }
 };
 
+/** Most contacts one bulk delete may remove — the list view's "select all" pages through this */
+export const MAX_BULK_DELETE = 1000;
+
+/**
+ * Bulk delete contacts
+ * POST /contacts/bulk-delete { ids: string[] } — same rules as deleting one contact.
+ * IDs that aren't contacts in your organization are reported back, not treated as an error,
+ * so a list that is partly stale (someone else already deleted a few) still goes through.
+ */
+export const bulkDeleteContacts = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const organizationId = requireOrganization(req, res);
+    if (!organizationId) return;
+
+    const raw = (req.body ?? {}).ids;
+    if (!Array.isArray(raw) || raw.length === 0) {
+      res.status(400).json({ status: false, message: 'ids must be a non-empty array of contact IDs' });
+      return;
+    }
+    if (raw.length > MAX_BULK_DELETE) {
+      res.status(400).json({ status: false, message: `Delete at most ${MAX_BULK_DELETE} contacts at once` });
+      return;
+    }
+    const invalid = raw.filter((id) => typeof id !== 'string' || !mongoose.Types.ObjectId.isValid(id));
+    if (invalid.length) {
+      res.status(400).json({ status: false, message: 'ids contains an invalid contact ID', data: { invalid_ids: invalid } });
+      return;
+    }
+
+    const ids = [...new Set(raw as string[])];
+    const objectIds = ids.map((id) => new mongoose.Types.ObjectId(id));
+    const filter = { _id: { $in: objectIds }, organization_id: organizationId };
+
+    const existing = await Contact.find(filter).select('_id').lean();
+    const found = new Set(existing.map((contact) => String(contact._id)));
+    const { deletedCount } = await Contact.deleteMany({ ...filter, _id: { $in: existing.map((contact) => contact._id) } });
+
+    res.json({
+      status: true,
+      message: `${deletedCount} contact${deletedCount === 1 ? '' : 's'} deleted`,
+      data: {
+        deleted: deletedCount,
+        deleted_ids: [...found],
+        not_found_ids: ids.filter((id) => !found.has(id))
+      }
+    });
+  } catch (error) {
+    handleError(res, error, 'Failed to delete contacts');
+  }
+};
+
 /**
  * Get contact activities
  * Returns all activities associated with a contact

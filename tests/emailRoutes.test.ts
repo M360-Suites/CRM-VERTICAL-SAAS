@@ -32,7 +32,10 @@ jest.mock('../src/controllers/broadcastController', () => {
       'sendBroadcast',
       'cancelBroadcastHandler',
       'sendTestBroadcast',
-      'listBroadcastRecipients'
+      'listBroadcastRecipients',
+      'addExternalRecipientsHandler',
+      'importExternalRecipients',
+      'removeExternalRecipients'
     ].map((name) => [name, stub(name)])
   );
 });

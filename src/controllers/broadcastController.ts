@@ -1,20 +1,23 @@
 /**
- * Broadcasts — bulk email to contacts through Ensend (batches of 250), with send history
+ * Broadcasts — bulk email to contacts, and to external addresses typed in by the user,
+ * through Ensend (batches of 250), with send history
  */
 import mongoose from 'mongoose';
 import { Response } from 'express';
 import { AuthRequest } from '../types';
-import { Broadcast, type IBroadcastAudience } from '../models/Broadcast';
+import { Broadcast, type IBroadcastAudience, type IExternalRecipient } from '../models/Broadcast';
 import { BroadcastRecipient } from '../models/BroadcastRecipient';
 import { EmailTemplate } from '../models/EmailTemplate';
 import { Contact, type Temperature } from '../models/Contact';
+import { EmailSuppression } from '../models/EmailSuppression';
 import { Organization } from '../models/Organization';
 import { User } from '../models/User';
 import { requireOrganization } from '../utils/tenant';
 import { optionalEnum, optionalObjectId, optionalString, parsePaging } from '../utils/revopsInput';
 import { prepareTemplateHtml, testMergeValues } from '../utils/emailTemplateRender';
 import { isEmailConfigured, sendBroadcastBatch, toEnsendTemplate } from '../utils/ensendMailer';
-import { buildAudienceFilter, cancelBroadcast, startBroadcast } from '../services/broadcastService';
+import { buildAudienceFilter, cancelBroadcast, hasRecipients, startBroadcast } from '../services/broadcastService';
+import { isValidEmail, normalizeHeader, parseCsvRows } from '../utils/csvImport';
 import { logger } from '../config/logger';
 import { handleError } from '../utils/errorHandler';
 
@@ -22,6 +25,7 @@ const MAX_HTML_LENGTH = 500_000;
 const MAX_DESIGN_LENGTH = 500_000;
 const MAX_TEST_RECIPIENTS = 5;
 const MAX_AUDIENCE_IDS = 10_000;
+const MAX_EXTERNAL_RECIPIENTS = 10_000;
 const BROADCAST_STATUSES = ['draft', 'scheduled', 'sending', 'sent', 'cancelled', 'failed'] as const;
 const RECIPIENT_STATUSES = ['queued', 'sending', 'sent', 'failed', 'bounced', 'complained', 'skipped'] as const;
 /** not_opened = delivered (status sent) but never opened */
@@ -42,6 +46,59 @@ const parseIdList = (value: unknown, field: string, errors: string[]): mongoose.
     return undefined;
   }
   return ids as mongoose.Types.ObjectId[];
+};
+
+const MAX_NAME_LENGTH = 200;
+
+/** One address (and optional name) → a recipient, or null when the address is invalid */
+const toExternalRecipient = (rawEmail: unknown, rawName?: unknown): IExternalRecipient | null => {
+  if (typeof rawEmail !== 'string') return null;
+  const email = rawEmail.trim().replace(/^mailto:/i, '').toLowerCase();
+  if (!email || email.length > 254 || !isValidEmail(email)) return null;
+  const name = typeof rawName === 'string' ? rawName.trim().slice(0, MAX_NAME_LENGTH) : '';
+  return name ? { email, name } : { email };
+};
+
+/**
+ * Entries are email strings or { email, name? }. Addresses are lowercased and
+ * de-duplicated (the first name given wins); bad entries are returned in invalid.
+ */
+const normalizeExternalEntries = (entries: unknown[]): { recipients: IExternalRecipient[]; invalid: string[] } => {
+  const byEmail = new Map<string, IExternalRecipient>();
+  const invalid: string[] = [];
+  for (const entry of entries) {
+    const isObject = Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
+    const recipient = isObject
+      ? toExternalRecipient((entry as { email?: unknown }).email, (entry as { name?: unknown }).name)
+      : toExternalRecipient(entry);
+    if (!recipient) {
+      const shown = isObject ? (entry as { email?: unknown }).email : entry;
+      invalid.push(typeof shown === 'string' && shown.trim() ? shown.trim() : '(empty)');
+      continue;
+    }
+    if (!byEmail.has(recipient.email)) byEmail.set(recipient.email, recipient);
+  }
+  return { recipients: [...byEmail.values()], invalid };
+};
+
+/**
+ * External recipients: each entry is an email string or { email, name? }. Addresses are
+ * lowercased and de-duplicated (the first name given wins). An empty array clears them.
+ */
+const parseExternalRecipients = (value: unknown, errors: string[]): IExternalRecipient[] | undefined => {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_EXTERNAL_RECIPIENTS) {
+    errors.push(`audience.external_recipients must be an array of up to ${MAX_EXTERNAL_RECIPIENTS} entries`);
+    return undefined;
+  }
+
+  const { recipients, invalid } = normalizeExternalEntries(value);
+  if (invalid.length) {
+    const shown = invalid.slice(0, 5).join(', ');
+    errors.push(`audience.external_recipients has ${invalid.length} invalid email address${invalid.length === 1 ? '' : 'es'}: ${shown}${invalid.length > 5 ? ', …' : ''}`);
+    return undefined;
+  }
+  return recipients;
 };
 
 const parseAudience = (value: unknown, errors: string[]): IBroadcastAudience | undefined => {
@@ -66,6 +123,7 @@ const parseAudience = (value: unknown, errors: string[]): IBroadcastAudience | u
   audience.owner_ids = parseIdList(raw.owner_ids, 'owner_ids', errors);
   audience.company_ids = parseIdList(raw.company_ids, 'company_ids', errors);
   audience.contact_ids = parseIdList(raw.contact_ids, 'contact_ids', errors);
+  audience.external_recipients = parseExternalRecipients(raw.external_recipients, errors);
 
   return audience;
 };
@@ -369,8 +427,10 @@ export const deleteBroadcast = async (req: AuthRequest, res: Response): Promise<
 };
 
 /**
- * POST /broadcasts/audience/preview — how many contacts an audience reaches
+ * POST /broadcasts/audience/preview — how many people an audience reaches
  * Body: { audience }
+ * count = contacts + external; external counts only addresses that aren't already
+ * reached as a contact and haven't unsubscribed.
  */
 export const previewAudience = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -385,28 +445,58 @@ export const previewAudience = async (req: AuthRequest, res: Response): Promise<
     }
 
     const filter = buildAudienceFilter(organizationId, audience);
-    if (!filter) {
-      res.json({ status: true, data: { count: 0, sample: [], opted_out: 0 } });
+    const externals = audience.external_recipients ?? [];
+    if (!filter && externals.length === 0) {
+      res.json({ status: true, data: { count: 0, contacts: 0, external: 0, sample: [], opted_out: 0 } });
       return;
     }
 
-    const { email_opt_out: _ignored, ...withoutOptOut } = filter;
-    const [count, sample, total] = await Promise.all([
-      Contact.countDocuments(filter),
-      Contact.find(filter).select('first_name last_name email').sort({ created_at: -1 }).limit(5).lean(),
-      Contact.countDocuments(withoutOptOut)
-    ]);
+    let contactCount = 0;
+    let optedOut = 0;
+    let sample: Array<{ id: unknown; name: string; email: unknown; external: boolean }> = [];
+    if (filter) {
+      const { email_opt_out: _ignored, ...withoutOptOut } = filter;
+      const [count, contacts, total] = await Promise.all([
+        Contact.countDocuments(filter),
+        Contact.find(filter).select('first_name last_name email').sort({ created_at: -1 }).limit(5).lean(),
+        Contact.countDocuments(withoutOptOut)
+      ]);
+      contactCount = count;
+      optedOut = total - count;
+      sample = contacts.map((contact) => ({
+        id: contact._id,
+        name: [contact.first_name, contact.last_name].filter(Boolean).join(' '),
+        email: contact.email,
+        external: false
+      }));
+    }
+
+    let externalCount = 0;
+    if (externals.length) {
+      const emails = externals.map((external) => external.email);
+      const [alreadyReached, optedOutContacts, suppressions] = await Promise.all([
+        filter ? Contact.distinct('email', { ...filter, email: { $in: emails } }) : Promise.resolve([]),
+        Contact.distinct('email', { organization_id: organizationId, email: { $in: emails }, email_opt_out: true }),
+        EmailSuppression.distinct('email', { organization_id: organizationId, email: { $in: emails } })
+      ]);
+      const reached = new Set(alreadyReached.map(String));
+      const blocked = new Set([...optedOutContacts, ...suppressions].map(String));
+      const eligible = externals.filter((external) => !reached.has(external.email) && !blocked.has(external.email));
+      externalCount = eligible.length;
+      optedOut += externals.filter((external) => !reached.has(external.email) && blocked.has(external.email)).length;
+      for (const external of eligible.slice(0, Math.max(0, 5 - sample.length))) {
+        sample.push({ id: null, name: external.name ?? '', email: external.email, external: true });
+      }
+    }
 
     res.json({
       status: true,
       data: {
-        count,
-        opted_out: total - count,
-        sample: sample.map((contact) => ({
-          id: contact._id,
-          name: [contact.first_name, contact.last_name].filter(Boolean).join(' '),
-          email: contact.email
-        }))
+        count: contactCount + externalCount,
+        contacts: contactCount,
+        external: externalCount,
+        opted_out: optedOut,
+        sample
       }
     });
   } catch (error) {
@@ -443,7 +533,7 @@ export const sendBroadcast = async (req: AuthRequest, res: Response): Promise<vo
       res.status(400).json({ status: false, message: contentProblem });
       return;
     }
-    if (!buildAudienceFilter(organizationId, broadcast.audience ?? {})) {
+    if (!hasRecipients(organizationId, broadcast.audience ?? {})) {
       res.status(400).json({ status: false, message: 'Choose an audience before sending' });
       return;
     }
@@ -476,7 +566,7 @@ export const sendBroadcast = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
-    res.status(202).json({ status: true, message: `Sending to ${queued} contacts`, data: serializeBroadcast(updated) });
+    res.status(202).json({ status: true, message: `Sending to ${queued} recipient${queued === 1 ? '' : 's'}`, data: serializeBroadcast(updated) });
   } catch (error) {
     handleError(res, error, 'Failed to send broadcast');
   }
@@ -643,7 +733,8 @@ export const listBroadcastRecipients = async (req: AuthRequest, res: Response): 
       data: {
         data: recipients.map((recipient) => ({
           id: recipient._id,
-          contact_id: recipient.contact_id,
+          contact_id: recipient.contact_id ?? null,
+          external: !recipient.contact_id,
           name: recipient.name ?? null,
           email: recipient.email,
           status: recipient.status,
@@ -662,5 +753,232 @@ export const listBroadcastRecipients = async (req: AuthRequest, res: Response): 
     });
   } catch (error) {
     handleError(res, error, 'Failed to load broadcast recipients');
+  }
+};
+
+/* ---- External recipients: add by hand, import from CSV, remove ---- */
+
+const EMAIL_HEADERS = ['email', 'email_address', 'emailaddress', 'e_mail', 'mail', 'email_id', 'work_email', 'primary_email'];
+const NAME_HEADERS = ['name', 'full_name', 'fullname', 'contact_name', 'display_name'];
+const FIRST_NAME_HEADERS = ['first_name', 'firstname', 'given_name'];
+const LAST_NAME_HEADERS = ['last_name', 'lastname', 'surname', 'family_name'];
+const MAX_REPORTED_INVALID = 50;
+
+const findColumn = (headers: string[], names: string[]): number => {
+  for (const name of names) {
+    const index = headers.indexOf(name);
+    if (index !== -1) return index;
+  }
+  return -1;
+};
+
+type InvalidEntry = { row?: number; value: string };
+
+/**
+ * Read addresses from a CSV. With a header row, the email column is found by name
+ * (email, email_address, …) and names come from name / full_name or first_name + last_name.
+ * Without a recognised email column, every row is scanned and its first valid address is
+ * used, so a plain list of addresses (one per line, no header) also works.
+ */
+export const readRecipientsCsv = (csv: string): { entries: Array<{ email: string; name?: string }>; invalid: InvalidEntry[]; rows: number } => {
+  const rows = parseCsvRows(csv.replace(/^\uFEFF/, ''));
+  if (rows.length === 0) return { entries: [], invalid: [], rows: 0 };
+
+  const headers = rows[0].map(normalizeHeader);
+  let emailColumn = findColumn(headers, EMAIL_HEADERS);
+  if (emailColumn === -1) emailColumn = headers.findIndex((header) => header.includes('email'));
+
+  const entries: Array<{ email: string; name?: string }> = [];
+  const invalid: InvalidEntry[] = [];
+
+  if (emailColumn === -1) {
+    rows.forEach((cells, index) => {
+      const email = cells.map((cell) => cell.trim()).find((cell) => toExternalRecipient(cell));
+      if (email) entries.push({ email });
+      // A header row we didn't recognise isn't an error
+      else if (index > 0) invalid.push({ row: index + 1, value: cells.join(',').trim().slice(0, 100) || '(empty)' });
+    });
+    return { entries, invalid, rows: rows.length };
+  }
+
+  const nameColumn = findColumn(headers, NAME_HEADERS);
+  const firstColumn = findColumn(headers, FIRST_NAME_HEADERS);
+  const lastColumn = findColumn(headers, LAST_NAME_HEADERS);
+  const cell = (cells: string[], column: number) => (column === -1 ? '' : (cells[column] ?? '').trim());
+
+  rows.slice(1).forEach((cells, index) => {
+    const email = cell(cells, emailColumn);
+    if (!toExternalRecipient(email)) {
+      invalid.push({ row: index + 2, value: email || '(empty)' });
+      return;
+    }
+    const name = cell(cells, nameColumn) || [cell(cells, firstColumn), cell(cells, lastColumn)].filter(Boolean).join(' ');
+    entries.push(name ? { email, name } : { email });
+  });
+  return { entries, invalid, rows: rows.length - 1 };
+};
+
+/**
+ * Add recipients to a draft or scheduled broadcast's external list (or replace it).
+ * Addresses already on the list are kept as they are; the list may hold at most
+ * MAX_EXTERNAL_RECIPIENTS addresses.
+ */
+const addExternalRecipients = async (
+  req: AuthRequest,
+  res: Response,
+  incoming: unknown[],
+  invalid: InvalidEntry[],
+  replace: boolean,
+  extra: Record<string, unknown> = {}
+): Promise<void> => {
+  const organizationId = requireOrganization(req, res);
+  if (!organizationId) return;
+  const id = parseId(req, res);
+  if (!id) return;
+
+  const broadcast = await Broadcast.findOne({ _id: id, organization_id: organizationId }).select('status audience').lean();
+  if (!broadcast) {
+    res.status(404).json({ status: false, message: 'Broadcast not found' });
+    return;
+  }
+  if (!['draft', 'scheduled'].includes(broadcast.status)) {
+    res.status(409).json({ status: false, message: 'Recipients can only be changed on draft or scheduled broadcasts' });
+    return;
+  }
+
+  const normalized = normalizeExternalEntries(incoming);
+  const allInvalid = [...invalid, ...normalized.invalid.map((value) => ({ value }))];
+  const invalidReport = {
+    invalid_count: allInvalid.length,
+    invalid: allInvalid.slice(0, MAX_REPORTED_INVALID)
+  };
+  if (normalized.recipients.length === 0 && !replace) {
+    res.status(400).json({ status: false, message: 'No valid email addresses found', data: { ...extra, ...invalidReport } });
+    return;
+  }
+
+  const existing = replace ? [] : (broadcast.audience?.external_recipients ?? []).map((r) => ({ email: r.email, ...(r.name ? { name: r.name } : {}) }));
+  const known = new Set(existing.map((recipient) => recipient.email));
+  const added = normalized.recipients.filter((recipient) => !known.has(recipient.email));
+  const list = [...existing, ...added];
+  if (list.length > MAX_EXTERNAL_RECIPIENTS) {
+    res.status(400).json({
+      status: false,
+      message: `A broadcast can have at most ${MAX_EXTERNAL_RECIPIENTS} external recipients (this would make ${list.length})`
+    });
+    return;
+  }
+
+  const updated = await Broadcast.findOneAndUpdate(
+    { _id: id, organization_id: organizationId, status: { $in: ['draft', 'scheduled'] } },
+    { $set: { 'audience.external_recipients': list } },
+    { new: true }
+  ).lean();
+  if (!updated) {
+    res.status(409).json({ status: false, message: 'Recipients can only be changed on draft or scheduled broadcasts' });
+    return;
+  }
+
+  res.json({
+    status: true,
+    message: `${added.length} recipient${added.length === 1 ? '' : 's'} added`,
+    data: {
+      ...extra,
+      added: added.length,
+      already_listed: normalized.recipients.length - added.length,
+      ...invalidReport,
+      total: list.length,
+      broadcast: serializeBroadcast(updated)
+    }
+  });
+};
+
+/** "a@x.com, b@x.com; c@x.com\nd@x.com" — what people paste into a "To" box */
+const splitPasted = (text: string): string[] => text.split(/[\s,;]+/).filter(Boolean);
+
+/**
+ * POST /broadcasts/:id/external-recipients — add addresses typed or pasted in by hand.
+ * Body: { recipients: [ "a@x.com" | { email, name? } ] } or { emails: "a@x.com, b@x.com …" }
+ */
+export const addExternalRecipientsHandler = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    let entries: unknown[];
+    if (Array.isArray(body.recipients)) entries = body.recipients;
+    else if (typeof body.emails === 'string') entries = splitPasted(body.emails);
+    else if (Array.isArray(body.emails)) entries = body.emails;
+    else {
+      res.status(400).json({ status: false, message: 'Send recipients (an array of emails or { email, name }) or emails (pasted text)' });
+      return;
+    }
+    if (entries.length > MAX_EXTERNAL_RECIPIENTS) {
+      res.status(400).json({ status: false, message: `Add at most ${MAX_EXTERNAL_RECIPIENTS} recipients at once` });
+      return;
+    }
+    await addExternalRecipients(req, res, entries, [], body.mode === 'replace');
+  } catch (error) {
+    handleError(res, error, 'Failed to add recipients');
+  }
+};
+
+/**
+ * POST /broadcasts/:id/external-recipients/import — CSV upload (field `file`).
+ * Optional form field mode=replace swaps the list instead of adding to it.
+ */
+export const importExternalRecipients = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!req.file) {
+      res.status(400).json({ status: false, message: 'CSV file is required' });
+      return;
+    }
+    const { entries, invalid, rows } = readRecipientsCsv(req.file.buffer.toString('utf8'));
+    if (rows > MAX_EXTERNAL_RECIPIENTS + 1) {
+      res.status(400).json({ status: false, message: `CSV file can contain at most ${MAX_EXTERNAL_RECIPIENTS} rows` });
+      return;
+    }
+    await addExternalRecipients(req, res, entries, invalid, (req.body ?? {}).mode === 'replace', { rows });
+  } catch (error) {
+    handleError(res, error, 'Failed to import recipients');
+  }
+};
+
+/**
+ * DELETE /broadcasts/:id/external-recipients — clear the list
+ * DELETE /broadcasts/:id/external-recipients/:email — remove one address
+ */
+export const removeExternalRecipients = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const organizationId = requireOrganization(req, res);
+    if (!organizationId) return;
+    const id = parseId(req, res);
+    if (!id) return;
+
+    const email = typeof req.params.email === 'string' ? req.params.email.trim().toLowerCase() : undefined;
+    const update = email
+      ? { $pull: { 'audience.external_recipients': { email } } }
+      : { $set: { 'audience.external_recipients': [] } };
+
+    const updated = await Broadcast.findOneAndUpdate(
+      { _id: id, organization_id: organizationId, status: { $in: ['draft', 'scheduled'] } },
+      update,
+      { new: true }
+    ).lean();
+    if (!updated) {
+      const exists = await Broadcast.exists({ _id: id, organization_id: organizationId });
+      res.status(exists ? 409 : 404).json({
+        status: false,
+        message: exists ? 'Recipients can only be changed on draft or scheduled broadcasts' : 'Broadcast not found'
+      });
+      return;
+    }
+
+    const total = updated.audience?.external_recipients?.length ?? 0;
+    res.json({
+      status: true,
+      message: email ? `${email} removed` : 'External recipients cleared',
+      data: { total, broadcast: serializeBroadcast(updated) }
+    });
+  } catch (error) {
+    handleError(res, error, 'Failed to remove recipients');
   }
 };

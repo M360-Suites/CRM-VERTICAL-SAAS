@@ -223,7 +223,8 @@ router.get('/google/callback', googleCallback);
  * @swagger
  * /auth/me:
  *   get:
- *     summary: Get current user profile
+ *     summary: Get current user profile, with their organization
+ *     description: data.organization holds the organization's id, name, slug, owner_id, is_active and assignment_mode (no API keys).
  *     tags: [Auth]
  *     security:
  *       - cookieAuth: []

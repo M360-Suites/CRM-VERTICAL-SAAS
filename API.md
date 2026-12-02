@@ -150,16 +150,36 @@ Login with email and password. The server sets the access token cookie after val
 ---
 
 #### GET /auth/me
-Get current user profile. **Requires auth.**
+Get current user profile, with their organization. **Requires auth.**
 
 **Response (200):**
 ```json
 {
   "status": true,
   "message": "User profile retrieved successfully",
-  "data": { "id", "email", "display_name", "avatar_url", "role", "created_at" }
+  "data": {
+    "id": "…",
+    "email": "ada@acme.com",
+    "display_name": "Ada",
+    "avatar_url": null,
+    "role": "admin",
+    "organization_id": "…",
+    "organization": {
+      "id": "…",
+      "name": "Acme",
+      "slug": "acme",
+      "owner_id": "…",
+      "is_active": true,
+      "assignment_mode": "auto",
+      "created_at": "2026-11-01T10:00:00.000Z",
+      "updated_at": "2026-11-01T10:00:00.000Z"
+    },
+    "created_at": "2026-11-01T10:00:00.000Z"
+  }
 }
 ```
+
+`organization` never includes API keys (use `/org-settings/api-keys`). `PATCH /auth/me` returns the same shape.
 
 ---
 
@@ -343,6 +363,7 @@ All contact routes require authentication.
 | POST | /contacts | Create contact | admin, sales_manager, sales_rep |
 | PATCH | /contacts/:id | Update contact | admin, sales_manager, sales_rep |
 | DELETE | /contacts/:id | Delete contact | admin, sales_manager |
+| POST | /contacts/bulk-delete | Delete many contacts | admin, sales_manager |
 | GET | /contacts/export | Export contacts | admin, sales_manager |
 | POST | /contacts/bulk-import | Bulk import | admin, sales_manager, sales_rep |
 | GET | /contacts/:id/activities | Get activities | All roles |
@@ -403,6 +424,27 @@ CSV columns:
 ```
 first_name, last_name, email, phone, role_title, company, industry, website, temperature, tags, owner_email, owner_name, last_contacted_at, created_at
 ```
+
+---
+
+#### POST /contacts/bulk-delete
+Delete up to 1000 contacts in one request.
+
+**Request Body:**
+```json
+{ "ids": ["6730…", "6731…"] }
+```
+
+**Response (200):**
+```json
+{
+  "status": true,
+  "message": "2 contacts deleted",
+  "data": { "deleted": 2, "deleted_ids": ["6730…", "6731…"], "not_found_ids": [] }
+}
+```
+
+IDs that aren't contacts in your organization (for example, already deleted by someone else) are skipped and listed in `not_found_ids`; the rest are still deleted. `400` if `ids` is missing, empty, longer than 1000, or contains a malformed ID (nothing is deleted then).
 
 ---
 
@@ -1096,12 +1138,12 @@ Bulk email to contacts through Ensend (batches of 250), with per-contact history
 |--------|----------|-------------|--------|
 | GET | /broadcasts?status&search&page&limit | History with `stats { total, sent, failed, bounced, complained, skipped, opened, clicked, delivered, open_rate, click_rate, click_to_open_rate }` (no `html`/`design`) | read |
 | POST | /broadcasts | Create a draft: `{ name, template_id?, subject?, html?, preview_text?, design?, audience? }`. **Only `name` is required**; subject and html are checked at send/test time. With `template_id` the subject, html, preview_text and design are copied from the template | manage |
-| POST | /broadcasts/audience/preview | `{ audience }` → `{ count, opted_out, sample }` | read |
+| POST | /broadcasts/audience/preview | `{ audience }` → `{ count, contacts, external, opted_out, sample: [{ id, name, email, external }] }`. `count` = `contacts` + `external` | read |
 | GET / PATCH / DELETE | /broadcasts/:id | Get with html + design / edit (draft or scheduled only, send only changed fields) / delete (drafts only) | read / manage |
 | POST | /broadcasts/:id/send | Send now (`202`), or `{ scheduled_at: ISO date-time }` to schedule (`200`). `400` "Add a subject before sending" if content is missing | manage |
 | POST | /broadcasts/:id/cancel | Stop a scheduled or sending broadcast; queued recipients are skipped | manage |
 | POST | /broadcasts/:id/test | Send a test with sample data. Goes to you, or `{ to: ["colleague@yourco.com"] }` sends to up to 5 **active members of your organization** → `{ ensend_ref, sent_to }`. Contact merge tags use each recipient's own name and email; company, deal and owner tags use sample data | manage |
-| GET | /broadcasts/:id/recipients?status&engagement&search&page&limit | Per-contact status: `queued`, `sending`, `sent`, `failed`, `bounced`, `complained`, `skipped`, plus `opened_at`, `open_count`, `clicked_at`, `click_count`. `engagement`: `opened`, `clicked` or `not_opened` (delivered but never opened) | read |
+| GET | /broadcasts/:id/recipients?status&engagement&search&page&limit | Per-recipient status (`external: true` and `contact_id: null` for addresses that aren't contacts): `queued`, `sending`, `sent`, `failed`, `bounced`, `complained`, `skipped`, plus `opened_at`, `open_count`, `clicked_at`, `click_count`. `engagement`: `opened`, `clicked` or `not_opened` (delivered but never opened) | read |
 | POST | /email-images | Upload an image for an email (multipart, field `image`; JPEG/PNG/GIF/WebP, max 5 MB) → `201 { url, public_id, width, height, format, bytes }`. `url` is a public Cloudinary https URL for `<img src>`. Not shown on the Documents page and not deletable, so sent emails never lose their images | manage |
 | GET | /email-suppressions?reason&search&page&limit | Contacts excluded from email (`reason`: `unsubscribed` / `bounced` / `complained`) → `{ data: [{ contact_id, name, email, reason, suppressed_at }], total, page, limit, total_pages, counts: { unsubscribed, bounced, complained } }` | manage |
 | DELETE | /email-suppressions/:contactId | Let the contact receive email again (they asked to rejoin, or a bad address was fixed). `409` if not suppressed | manage |
@@ -1144,6 +1186,36 @@ Bulk email to contacts through Ensend (batches of 250), with per-contact history
 
 **Audience:** `{ "all": true }`, or filters that must all match: `tags` (any of), `temperature` (`hot`/`warm`/`cold`), `owner_ids`, `company_ids`. `contact_ids` sends to exactly those contacts. Contacts without an email, or who unsubscribed, bounced or complained, are always excluded. Recipients are snapshotted when sending starts; each email address gets one copy.
 
+**External recipients** (people who aren't in the CRM): add `external_recipients` to the audience — an array of email strings or `{ "email", "name" }` objects, up to 10,000. They're sent to on top of the contact audience, or on their own (`{ "external_recipients": ["a@x.com"] }` is a valid audience).
+
+```json
+"audience": {
+  "tags": ["vip"],
+  "external_recipients": ["partner@example.com", { "email": "ada@example.com", "name": "Ada Lovelace" }]
+}
+```
+
+- Addresses are lowercased and de-duplicated. One invalid address rejects the request with `400` listing the bad ones. Send `[]` to clear the list.
+- An address that belongs to a contact is sent as that contact (their merge values and opt-out apply), and only once even if the contact is also in the filtered audience.
+- Merge tags for an external recipient: `contact.first_name`/`last_name`/`full_name` come from `name` (first word / the rest), `contact.email` from the address, `organization.name` as usual; other contact, company and deal tags are blank.
+- Each external recipient gets their own unsubscribe link. Unsubscribing adds the address to the organization's suppression list (and opts out any contact with that address), so they're left out of every later broadcast.
+- Contacts aren't created for external recipients.
+
+**Adding external recipients by hand or from a CSV** (draft or scheduled broadcasts; these add to `audience.external_recipients`, so the frontend doesn't need to resend the whole audience):
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | /broadcasts/:id/external-recipients | Typed or pasted: `{ "emails": "a@x.com, b@y.com
+c@z.com" }` (split on commas, semicolons, spaces, new lines) or `{ "recipients": ["a@x.com", { "email": "b@y.com", "name": "Bea" }] }` |
+| POST | /broadcasts/:id/external-recipients/import | CSV upload, multipart field `file` (max 5 MB, 10,000 rows) |
+| DELETE | /broadcasts/:id/external-recipients/:email | Remove one address |
+| DELETE | /broadcasts/:id/external-recipients | Clear the list |
+
+- Both POSTs add to the list by default; send `mode=replace` (JSON field or form field) to swap it instead.
+- Valid addresses are added, and invalid ones are reported back without failing the request. Addresses already on the list are left as they are. Response `data`: `{ added, already_listed, invalid_count, invalid: [{ row?, value }] (first 50), total, broadcast }`, plus `rows` for imports.
+- CSV columns: the email column is found by header (`email`, `email_address`, `e_mail`, `mail`, or any header containing "email"); names come from `name`/`full_name`, or `first_name` + `last_name`. Other columns are ignored. A file with only addresses, one per line and no header, works too.
+- `400` if nothing valid was given or the list would go over 10,000; `409` once the broadcast is sending or sent. Admin only, like the other broadcast changes.
+
 **Statuses:** `draft` → `scheduled` → `sending` → `sent` | `cancelled` | `failed` (e.g. no eligible recipients).
 
 #### Opt-outs (public)
@@ -1151,7 +1223,7 @@ Bulk email to contacts through Ensend (batches of 250), with per-contact history
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | /public/email/unsubscribe?token= | Confirmation page linked from every email |
-| POST | /public/email/unsubscribe?token= | Opts the contact out (also RFC 8058 one-click from Gmail/Yahoo) |
+| POST | /public/email/unsubscribe?token= | Opts the contact — or, for an external recipient, the address — out (also RFC 8058 one-click from Gmail/Yahoo) |
 
 Contacts carry `email_opt_out`, `email_opt_out_reason` (`unsubscribed` / `bounced` / `complained`) and `email_opt_out_at`.
 

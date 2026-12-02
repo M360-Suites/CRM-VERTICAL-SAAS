@@ -45,6 +45,7 @@ const sendBroadcastBatch = jest.fn().mockResolvedValue('ref-1');
 jest.mock('../src/models/Broadcast', () => ({ Broadcast: broadcastModel }));
 jest.mock('../src/models/BroadcastRecipient', () => ({ BroadcastRecipient: recipientModel }));
 jest.mock('../src/models/Contact', () => ({ Contact: contactModel }));
+jest.mock('../src/models/EmailSuppression', () => ({ EmailSuppression: { find: () => select([]) } }));
 jest.mock('../src/models/Organization', () => ({ Organization: { findById: () => select({ name: 'Acme' }) } }));
 jest.mock('../src/models/User', () => ({ User: { findById: () => select(null) } }));
 jest.mock('../src/config', () => ({ __esModule: true, default: { JWT_SECRET: 'test', BACKEND_URL: 'https://api.test' } }));

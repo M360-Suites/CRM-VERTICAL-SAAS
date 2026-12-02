@@ -1,6 +1,6 @@
 /**
  * BroadcastRecipient model
- * Per-contact delivery record for a Broadcast — the send queue and the history.
+ * Per-recipient delivery record for a Broadcast (a contact, or an external address) — the send queue and the history.
  */
 import mongoose, { Document, Schema } from 'mongoose';
 
@@ -9,7 +9,8 @@ export type BroadcastRecipientStatus = 'queued' | 'sending' | 'sent' | 'failed' 
 export interface IBroadcastRecipient extends Document {
   organization_id: mongoose.Types.ObjectId;
   broadcast_id: mongoose.Types.ObjectId;
-  contact_id: mongoose.Types.ObjectId;
+  /** Missing for external recipients — addresses that aren't contacts in the CRM */
+  contact_id?: mongoose.Types.ObjectId | null;
   email: string;
   name?: string;
   status: BroadcastRecipientStatus;
@@ -32,7 +33,7 @@ const BroadcastRecipientSchema = new Schema<IBroadcastRecipient>(
   {
     organization_id: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
     broadcast_id: { type: Schema.Types.ObjectId, ref: 'Broadcast', required: true },
-    contact_id: { type: Schema.Types.ObjectId, ref: 'Contact', required: true },
+    contact_id: { type: Schema.Types.ObjectId, ref: 'Contact', default: null },
     email: { type: String, required: true, lowercase: true, trim: true },
     name: { type: String },
     status: {

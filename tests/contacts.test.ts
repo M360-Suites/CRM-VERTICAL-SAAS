@@ -103,4 +103,60 @@ describe('contacts API', () => {
       'owner@example.com,Owner,2026-11-18T10:00:00.000Z,2026-11-01T08:30:00.000Z'
     );
   });
+
+  describe('POST /contacts/bulk-delete', () => {
+    const a = '507f1f77bcf86cd799439021';
+    const b = '507f1f77bcf86cd799439022';
+    const gone = '507f1f77bcf86cd799439023';
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('deletes the contacts in the organization and reports the ones it could not find', async () => {
+      const findSpy = jest.spyOn(Contact, 'find').mockReturnValue({
+        select: () => ({ lean: () => Promise.resolve([{ _id: a }, { _id: b }]) })
+      } as never);
+      const deleteSpy = jest.spyOn(Contact, 'deleteMany').mockResolvedValue({ deletedCount: 2 } as never);
+
+      const response = await authenticated(request(app).post('/contacts/bulk-delete')).send({ ids: [a, b, gone, a] });
+
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({
+        status: true,
+        message: '2 contacts deleted',
+        data: { deleted: 2, deleted_ids: [a, b], not_found_ids: [gone] }
+      });
+      const filter = findSpy.mock.calls[0][0] as unknown as { _id: { $in: unknown[] }; organization_id: unknown };
+      expect(filter._id.$in.map(String)).toEqual([a, b, gone]);
+      expect(String(filter.organization_id)).toBe('507f1f77bcf86cd799439012');
+      const deleteFilter = deleteSpy.mock.calls[0][0] as unknown as { _id: { $in: unknown[] }; organization_id: unknown };
+      expect(deleteFilter._id.$in.map(String)).toEqual([a, b]);
+      expect(String(deleteFilter.organization_id)).toBe('507f1f77bcf86cd799439012');
+    });
+
+    it.each([
+      ['missing ids', {}],
+      ['an empty list', { ids: [] }],
+      ['a non-array', { ids: a }]
+    ])('rejects %s', async (_case, body) => {
+      const response = await authenticated(request(app).post('/contacts/bulk-delete')).send(body);
+      expect(response.status).toBe(400);
+      expect(response.body.message).toMatch(/non-empty array/);
+    });
+
+    it('rejects a malformed ID without deleting anything', async () => {
+      const deleteSpy = jest.spyOn(Contact, 'deleteMany');
+      const response = await authenticated(request(app).post('/contacts/bulk-delete')).send({ ids: [a, 'nope'] });
+
+      expect(response.status).toBe(400);
+      expect(response.body.data).toEqual({ invalid_ids: ['nope'] });
+      expect(deleteSpy).not.toHaveBeenCalled();
+    });
+
+    it('caps a single request at 1000 IDs', async () => {
+      const ids = Array.from({ length: 1001 }, () => a);
+      const response = await authenticated(request(app).post('/contacts/bulk-delete')).send({ ids });
+      expect(response.status).toBe(400);
+      expect(response.body.message).toMatch(/at most 1000/);
+    });
+  });
 });

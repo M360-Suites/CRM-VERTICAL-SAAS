@@ -62,7 +62,8 @@ const toCustomFieldKey = (header: string): string =>
 /** Drops scheme-style labels exporters prepend, e.g. Meta Lead Ads "p:+234..." or "tel:+1..." */
 export const cleanPhone = (phone: string): string => phone.replace(/^[a-z]+:\s*/i, '');
 
-const parseCsvRows = (csv: string): string[][] => {
+/** Raw CSV rows (quotes handled, blank lines dropped), header row included */
+export const parseCsvRows = (csv: string): string[][] => {
   const rows: string[][] = [];
   let current = '';
   let row: string[] = [];

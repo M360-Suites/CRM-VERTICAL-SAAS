@@ -1,6 +1,7 @@
 /**
- * Broadcasts — bulk email to contacts through Ensend.
+ * Broadcasts — bulk email to contacts (and external addresses) through Ensend.
  *  - buildAudienceFilter: turns a broadcast audience into a Contact query
+ *  - hasRecipients: whether an audience names anyone at all (contacts or external)
  *  - startBroadcast: snapshots the audience into BroadcastRecipient rows
  *  - sendNextBroadcastBatch: called by the dispatcher; claims up to 250 queued
  *    recipients and sends them as one Ensend broadcast batch, personalised via
@@ -11,6 +12,7 @@ import mongoose from 'mongoose';
 import { Broadcast, type IBroadcast, type IBroadcastAudience } from '../models/Broadcast';
 import { BroadcastRecipient, type IBroadcastRecipient } from '../models/BroadcastRecipient';
 import { Contact } from '../models/Contact';
+import { EmailSuppression } from '../models/EmailSuppression';
 import { Organization } from '../models/Organization';
 import { User } from '../models/User';
 import { logger } from '../config/logger';
@@ -23,7 +25,7 @@ import {
   toEnsendTemplate,
   type EnsendTemplate
 } from '../utils/ensendMailer';
-import { buildMergeValues, buildUnsubscribeUrl, prepareTemplateHtml } from '../utils/emailTemplateRender';
+import { buildExternalUnsubscribeUrl, buildMergeValues, buildUnsubscribeUrl, prepareTemplateHtml } from '../utils/emailTemplateRender';
 import { TRACKING_TOKEN_KEY, addBroadcastTracking, createTrackingToken } from '../utils/emailTracking';
 
 const INSERT_CHUNK = 500;
@@ -72,6 +74,58 @@ export const buildAudienceFilter = (
   return narrowed ? filter : null;
 };
 
+/** True when the audience reaches some contacts or lists external addresses */
+export const hasRecipients = (organizationId: mongoose.Types.ObjectId, audience: IBroadcastAudience): boolean =>
+  Boolean(buildAudienceFilter(organizationId, audience)) || Boolean(audience.external_recipients?.length);
+
+const fullName = (first?: string | null, last?: string | null): string => [first, last].filter(Boolean).join(' ');
+
+/** "Ada King Lovelace" → first "Ada", last "King Lovelace" — for merge tags on external recipients */
+const splitName = (name?: string | null): { first_name?: string; last_name?: string } => {
+  const [first, ...rest] = (name ?? '').trim().split(/\s+/).filter(Boolean);
+  return { first_name: first, last_name: rest.join(' ') || undefined };
+};
+
+/**
+ * Turn external addresses into recipient rows. An address that belongs to a contact
+ * in the organization is sent as that contact (their merge values, their opt-out);
+ * addresses that unsubscribed — as a contact or as an external recipient — are left out.
+ */
+const externalRecipientRows = async (
+  broadcast: Pick<IBroadcast, '_id' | 'organization_id'>,
+  externals: Array<{ email: string; name?: string }>
+): Promise<Array<Record<string, unknown>>> => {
+  const emails = externals.map((external) => external.email);
+  const [contacts, suppressions] = await Promise.all([
+    Contact.find({ organization_id: broadcast.organization_id, email: { $in: emails } })
+      .select('_id email first_name last_name email_opt_out')
+      .lean(),
+    EmailSuppression.find({ organization_id: broadcast.organization_id, email: { $in: emails } }).select('email').lean()
+  ]);
+
+  const suppressed = new Set(suppressions.map((row) => row.email));
+  const contactsByEmail = new Map<string, (typeof contacts)[number]>();
+  for (const contact of contacts) {
+    const email = String(contact.email);
+    // An address opted out on any of its contacts stays opted out
+    if (contact.email_opt_out) suppressed.add(email);
+    if (!contactsByEmail.has(email)) contactsByEmail.set(email, contact);
+  }
+
+  return externals
+    .filter((external) => !suppressed.has(external.email))
+    .map((external) => {
+      const contact = contactsByEmail.get(external.email);
+      return {
+        organization_id: broadcast.organization_id,
+        broadcast_id: broadcast._id,
+        contact_id: contact?._id ?? null,
+        email: external.email,
+        name: (contact && fullName(contact.first_name, contact.last_name)) || external.name || undefined
+      };
+    });
+};
+
 const isDuplicateKeyError = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && (error as { code?: number }).code === 11000;
 
@@ -99,27 +153,28 @@ export const startBroadcast = async (broadcastId: mongoose.Types.ObjectId, sentB
 
   const filter = buildAudienceFilter(broadcast.organization_id, broadcast.audience);
   let queued = 0;
+  let batch: Array<Record<string, unknown>> = [];
+
+  const flush = async () => {
+    if (batch.length === 0) return;
+    let inserted = 0;
+    try {
+      inserted = (await BroadcastRecipient.insertMany(batch, { ordered: false })).length;
+    } catch (error) {
+      // Duplicate emails (across contacts, or an external address that's also in the
+      // contact audience) are dropped by the unique index; keep the rest
+      const insertedDocs = (error as { insertedDocs?: unknown[] }).insertedDocs;
+      if (!isDuplicateKeyError(error) && !Array.isArray(insertedDocs)) throw error;
+      inserted = Array.isArray(insertedDocs) ? insertedDocs.length : 0;
+    }
+    batch = [];
+    queued += inserted;
+    // Counted per chunk so the total is right even while the snapshot is still running
+    await Broadcast.updateOne({ _id: broadcast._id }, { $inc: { 'stats.total': inserted } });
+  };
 
   if (filter) {
     const cursor = Contact.find(filter).select('_id email first_name last_name').lean().cursor();
-    let batch: Array<Record<string, unknown>> = [];
-
-    const flush = async () => {
-      if (batch.length === 0) return;
-      let inserted = 0;
-      try {
-        inserted = (await BroadcastRecipient.insertMany(batch, { ordered: false })).length;
-      } catch (error) {
-        // Duplicate emails across contacts are dropped by the unique index; keep the rest
-        const insertedDocs = (error as { insertedDocs?: unknown[] }).insertedDocs;
-        if (!isDuplicateKeyError(error) && !Array.isArray(insertedDocs)) throw error;
-        inserted = Array.isArray(insertedDocs) ? insertedDocs.length : 0;
-      }
-      batch = [];
-      queued += inserted;
-      // Counted per chunk so the total is right even while the snapshot is still running
-      await Broadcast.updateOne({ _id: broadcast._id }, { $inc: { 'stats.total': inserted } });
-    };
 
     for await (const contact of cursor) {
       batch.push({
@@ -131,6 +186,12 @@ export const startBroadcast = async (broadcastId: mongoose.Types.ObjectId, sentB
       });
       if (batch.length >= INSERT_CHUNK) await flush();
     }
+    await flush();
+  }
+
+  const externals = broadcast.audience?.external_recipients ?? [];
+  for (let start = 0; start < externals.length; start += INSERT_CHUNK) {
+    batch = await externalRecipientRows(broadcast, externals.slice(start, start + INSERT_CHUNK));
     await flush();
   }
 
@@ -292,20 +353,47 @@ export const sendNextBroadcastBatch = async (): Promise<number> => {
       return recipients.length;
     }
 
-    const contacts = await Contact.find({
-      _id: { $in: recipients.map((recipient) => recipient.contact_id) },
-      organization_id: recipients[0].organization_id
-    })
-      .select('first_name last_name email phone role_title company_id email_opt_out')
-      .populate('company_id', 'name')
-      .lean();
+    const organizationId = recipients[0].organization_id;
+    const contactIds = recipients.flatMap((recipient) => (recipient.contact_id ? [recipient.contact_id] : []));
+    const [contacts, suppressions] = await Promise.all([
+      contactIds.length
+        ? Contact.find({ _id: { $in: contactIds }, organization_id: organizationId })
+            .select('first_name last_name email phone role_title company_id email_opt_out')
+            .populate('company_id', 'name')
+            .lean()
+        : Promise.resolve([]),
+      EmailSuppression.find({ organization_id: organizationId, email: { $in: recipients.map((recipient) => recipient.email) } })
+        .select('email')
+        .lean()
+    ]);
     const contactsById = new Map(contacts.map((contact) => [String(contact._id), contact]));
+    const suppressed = new Set(suppressions.map((row) => row.email));
 
     const deletedIds: mongoose.Types.ObjectId[] = [];
     const optedOutIds: mongoose.Types.ObjectId[] = [];
     const batch: Array<{ address: string; name?: string; variables: Record<string, string> }> = [];
 
     for (const recipient of recipients) {
+      // Re-checked at send time: they may have unsubscribed after the broadcast started
+      if (suppressed.has(recipient.email)) {
+        optedOutIds.push(recipient._id as mongoose.Types.ObjectId);
+        continue;
+      }
+
+      if (!recipient.contact_id) {
+        const values = {
+          ...buildMergeValues({
+            contact: { ...splitName(recipient.name), email: recipient.email },
+            organization: { name: context.organizationName },
+            unsubscribe_url: buildExternalUnsubscribeUrl(String(organizationId), recipient.email)
+          }),
+          [TRACKING_TOKEN_KEY]: createTrackingToken(String(recipient._id))
+        };
+        batch.push({ address: recipient.email, name: recipient.name, variables: context.template.variablesFor(values) });
+        eligibleIds.push(recipient._id as mongoose.Types.ObjectId);
+        continue;
+      }
+
       const contact = contactsById.get(String(recipient.contact_id));
       if (!contact) {
         deletedIds.push(recipient._id as mongoose.Types.ObjectId);
@@ -330,7 +418,7 @@ export const sendNextBroadcastBatch = async (): Promise<number> => {
     }
 
     await settleRecipients(broadcastId, deletedIds, 'skipped', { error: 'Contact was deleted' });
-    await settleRecipients(broadcastId, optedOutIds, 'skipped', { error: 'Contact has unsubscribed' });
+    await settleRecipients(broadcastId, optedOutIds, 'skipped', { error: 'Recipient has unsubscribed' });
     if (batch.length === 0) return recipients.length;
 
     isFirstBatch = !context.broadcast.ensend_ref;

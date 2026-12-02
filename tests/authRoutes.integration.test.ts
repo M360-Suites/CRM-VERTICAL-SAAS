@@ -27,7 +27,8 @@ jest.mock('../src/models/User', () => ({
     findById
   })
 }));
-jest.mock('../src/models/Organization', () => ({ Organization: { create: createOrganization } }));
+const findOrganizationById = jest.fn();
+jest.mock('../src/models/Organization', () => ({ Organization: { create: createOrganization, findById: findOrganizationById } }));
 jest.mock('../src/models/EmailVerificationOtp', () => ({
   EmailVerificationOtp: { countDocuments, updateMany, create: createOtp, findOne: findEmailOtp }
 }));
@@ -144,13 +145,30 @@ describe('auth HTTP API', () => {
       select: jest.fn().mockResolvedValue({ _id: 'user-1', email: 'ada@example.com', display_name: 'Ada', role: 'admin', organization_id: 'org-1' })
     });
 
+    findOrganizationById.mockReturnValue({
+      select: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue({ _id: 'org-1', name: 'Acme', slug: 'acme', owner_id: 'user-1', is_active: true, assignment_mode: 'manual', secretKey: 'sk_live_x' })
+      })
+    });
+
     const response = await request(app).get('/auth/me');
 
     expect(response.status).toBe(200);
-    expect(response.body).toMatchObject({ status: true, data: { id: 'user-1', email: 'ada@example.com', display_name: 'Ada' } });
+    expect(response.body).toMatchObject({
+      status: true,
+      data: {
+        id: 'user-1',
+        email: 'ada@example.com',
+        display_name: 'Ada',
+        organization: { id: 'org-1', name: 'Acme', slug: 'acme', owner_id: 'user-1', is_active: true, assignment_mode: 'manual' }
+      }
+    });
+    expect(JSON.stringify(response.body)).not.toContain('sk_live');
+    expect(findOrganizationById).toHaveBeenCalledWith('org-1');
   });
 
   it('updates the current user profile through the real HTTP route', async () => {
+    findOrganizationById.mockReturnValue({ select: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue(null) }) });
     findOneAndUpdate.mockReturnValue({
       select: jest.fn().mockResolvedValue({ _id: 'user-1', email: 'ada@example.com', display_name: 'Ada Updated', role: 'admin', organization_id: 'org-1' })
     });

@@ -8,9 +8,10 @@ import mongoose from 'mongoose';
 import { Request, Response } from 'express';
 import { logger } from '../config/logger';
 import { Contact } from '../models/Contact';
+import { EmailSuppression } from '../models/EmailSuppression';
 import { BroadcastRecipient } from '../models/BroadcastRecipient';
 import { Broadcast } from '../models/Broadcast';
-import { verifyUnsubscribeToken } from '../utils/emailTemplateRender';
+import { parseUnsubscribeToken, type UnsubscribeTarget } from '../utils/emailTemplateRender';
 import { verifyLinkSignature, verifyTrackingToken } from '../utils/emailTracking';
 
 /* ---- Unsubscribe ---- */
@@ -28,10 +29,36 @@ const tokenFrom = (req: Request): string => {
   return typeof value === 'string' ? value : '';
 };
 
-const findContactForToken = (token: string) => {
-  const contactId = verifyUnsubscribeToken(token);
-  if (!contactId || !mongoose.Types.ObjectId.isValid(contactId)) return null;
-  return contactId;
+/** A contact, or an external address in an organization; null when the token is bad */
+const targetForToken = (token: string): UnsubscribeTarget | null => {
+  const target = parseUnsubscribeToken(token);
+  if (!target) return null;
+  if (target.type === 'contact') return mongoose.Types.ObjectId.isValid(target.contactId) ? target : null;
+  return mongoose.Types.ObjectId.isValid(target.organizationId) ? target : null;
+};
+
+/**
+ * External recipients go on the organization's suppression list. Any contact in that
+ * organization with the same address is opted out too, so the person isn't mailed
+ * again just because they're also (or later added) in the CRM.
+ */
+const optOut = async (target: UnsubscribeTarget): Promise<void> => {
+  const optOutUpdate = { $set: { email_opt_out: true, email_opt_out_reason: 'unsubscribed', email_opt_out_at: new Date() } };
+  if (target.type === 'contact') {
+    await Contact.updateOne({ _id: target.contactId, email_opt_out: { $ne: true } }, optOutUpdate);
+    return;
+  }
+
+  const organizationId = new mongoose.Types.ObjectId(target.organizationId);
+  await EmailSuppression.updateOne(
+    { organization_id: organizationId, email: target.email },
+    { $setOnInsert: { reason: 'unsubscribed' } },
+    { upsert: true }
+  ).catch((error) => {
+    // Two clicks at once: the other request already added it
+    if ((error as { code?: number }).code !== 11000) throw error;
+  });
+  await Contact.updateMany({ organization_id: organizationId, email: target.email, email_opt_out: { $ne: true } }, optOutUpdate);
 };
 
 /**
@@ -40,7 +67,7 @@ const findContactForToken = (token: string) => {
  */
 export const showUnsubscribePage = (req: Request, res: Response): void => {
   const token = tokenFrom(req);
-  if (!findContactForToken(token)) {
+  if (!targetForToken(token)) {
     res.status(400).type('html').send(page('Invalid link', '<h1>Invalid link</h1><p>This unsubscribe link is invalid or incomplete.</p>'));
     return;
   }
@@ -56,20 +83,17 @@ export const showUnsubscribePage = (req: Request, res: Response): void => {
 };
 
 /**
- * POST /public/email/unsubscribe — opt the contact out
+ * POST /public/email/unsubscribe — opt the contact (or external address) out
  */
 export const unsubscribe = async (req: Request, res: Response): Promise<void> => {
-  const contactId = findContactForToken(tokenFrom(req));
-  if (!contactId) {
+  const target = targetForToken(tokenFrom(req));
+  if (!target) {
     res.status(400).type('html').send(page('Invalid link', '<h1>Invalid link</h1><p>This unsubscribe link is invalid or incomplete.</p>'));
     return;
   }
 
   try {
-    await Contact.updateOne(
-      { _id: contactId, email_opt_out: { $ne: true } },
-      { $set: { email_opt_out: true, email_opt_out_reason: 'unsubscribed', email_opt_out_at: new Date() } }
-    );
+    await optOut(target);
     res.type('html').send(page('Unsubscribed', "<h1>You're unsubscribed</h1><p>You won't receive these emails anymore.</p>"));
   } catch (error) {
     logger.error({ err: error }, 'Unsubscribe failed');

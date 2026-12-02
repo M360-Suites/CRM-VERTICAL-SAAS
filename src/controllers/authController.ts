@@ -478,6 +478,38 @@ export const login = async (req: AuthRequest, res: Response): Promise<void> => {
   }
 };
 
+/**
+ * The user's organization as /auth/me shows it. API keys are left out on purpose:
+ * they have their own endpoint (/org-settings/api-keys) with its own access rules.
+ */
+const loadOrganizationSummary = async (organizationId: unknown) => {
+  const organization = await Organization.findById(organizationId)
+    .select('name slug owner_id is_active assignment_mode created_at updated_at')
+    .lean();
+  if (!organization) return null;
+  return {
+    id: organization._id,
+    name: organization.name,
+    slug: organization.slug,
+    owner_id: organization.owner_id ?? null,
+    is_active: organization.is_active,
+    assignment_mode: organization.assignment_mode ?? 'auto',
+    created_at: organization.created_at,
+    updated_at: organization.updated_at
+  };
+};
+
+const serializeProfile = (user: IUser, organization: Awaited<ReturnType<typeof loadOrganizationSummary>>) => ({
+  id: user._id,
+  email: user.email,
+  display_name: user.display_name,
+  avatar_url: user.avatar_url,
+  role: user.role,
+  organization_id: user.organization_id,
+  organization,
+  created_at: user.created_at
+});
+
 export const getMe = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const organizationId = requireOrganization(req, res);
@@ -496,15 +528,7 @@ export const getMe = async (req: AuthRequest, res: Response): Promise<void> => {
     res.json({
       status: true,
       message: 'User profile retrieved successfully',
-      data: {
-        id: user._id,
-        email: user.email,
-        display_name: user.display_name,
-        avatar_url: user.avatar_url,
-        role: user.role,
-        organization_id: user.organization_id,
-        created_at: user.created_at
-      }
+      data: serializeProfile(user, await loadOrganizationSummary(organizationId))
     });
   } catch (error) {
     handleError(res, error, 'Failed to fetch user');
@@ -540,15 +564,7 @@ export const updateMe = async (req: AuthRequest, res: Response): Promise<void> =
     res.json({
       status: true,
       message: 'Profile updated successfully',
-      data: {
-        id: user._id,
-        email: user.email,
-        display_name: user.display_name,
-        avatar_url: user.avatar_url,
-        role: user.role,
-        organization_id: user.organization_id,
-        created_at: user.created_at
-      }
+      data: serializeProfile(user, await loadOrganizationSummary(organizationId))
     });
   } catch (error) {
     handleError(res, error, 'Failed to update user');

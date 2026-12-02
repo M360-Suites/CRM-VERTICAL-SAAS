@@ -2,19 +2,16 @@
  * Public email endpoints
  *  - Unsubscribe links from broadcasts/triggers (GET shows a confirm page, POST opts out;
  *    POST also serves RFC 8058 one-click unsubscribe from mail clients)
- *  - Sender.net bounce webhooks (bounces/new)
+ *  - Open and click tracking for broadcasts (tracking image + wrapped links)
  */
-import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Request, Response } from 'express';
-import config from '../config';
 import { logger } from '../config/logger';
-import { Contact, type EmailOptOutReason } from '../models/Contact';
+import { Contact } from '../models/Contact';
 import { BroadcastRecipient } from '../models/BroadcastRecipient';
 import { Broadcast } from '../models/Broadcast';
-import { TriggerRun } from '../models/TriggerRun';
 import { verifyUnsubscribeToken } from '../utils/emailTemplateRender';
-import { handleError } from '../utils/errorHandler';
+import { verifyLinkSignature, verifyTrackingToken } from '../utils/emailTracking';
 
 /* ---- Unsubscribe ---- */
 
@@ -80,86 +77,82 @@ export const unsubscribe = async (req: Request, res: Response): Promise<void> =>
   }
 };
 
-/* ---- Sender.net bounce webhook ---- */
+/* ---- Open and click tracking ---- */
 
-const timingSafeEqual = (a: string, b: string): boolean => {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  return left.length === right.length && crypto.timingSafeEqual(left, right);
-};
-
-const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-const optOutAddresses = async (
-  emails: string[],
-  reason: EmailOptOutReason,
-  organizationId?: mongoose.Types.ObjectId
-): Promise<void> => {
-  for (const email of emails) {
-    await Contact.updateMany(
-      {
-        email: { $regex: `^${escapeRegex(email.trim())}$`, $options: 'i' },
-        email_opt_out: { $ne: true },
-        ...(organizationId ? { organization_id: organizationId } : {})
-      },
-      { $set: { email_opt_out: true, email_opt_out_reason: reason, email_opt_out_at: new Date() } }
-    );
-  }
-};
-
-const firstString = (...values: unknown[]): string | undefined =>
-  values.find((value): value is string => typeof value === 'string' && value.trim() !== '');
+/** Transparent 1×1 GIF */
+const TRACKING_PIXEL = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 
 /**
- * Apply one Sender.net bounce event. Sender doesn't publish the bounces/new
- * schema, so the address, email id and bounce type are read from the fields
- * its other payloads use, at the top level or under `data`.
+ * Stamp the first time of an engagement and bump its count. The broadcast's
+ * unique counter only moves on the first one, so stats.opened / stats.clicked
+ * count people, not repeat opens.
  */
-export const applySenderBounce = async (event: Record<string, any>): Promise<void> => {
-  const data: Record<string, any> = event?.data && typeof event.data === 'object' ? event.data : event ?? {};
-  const email = firstString(data.email, data.recipient, data.to?.email, data.subscriber?.email, event?.email);
-  const messageId = firstString(data.emailId, data.email_id, data.message_id, event?.emailId);
-  const bounceType = firstString(data.bounce_type, data.type, data.status?.email)?.toLowerCase() ?? '';
+const recordFirst = async (recipientId: string, field: 'opened' | 'clicked'): Promise<void> => {
+  const at = `${field}_at`;
+  const count = field === 'opened' ? 'open_count' : 'click_count';
+  const first = await BroadcastRecipient.findOneAndUpdate(
+    { _id: recipientId, [at]: null },
+    { $set: { [at]: new Date() }, $inc: { [count]: 1 } }
+  )
+    .select('broadcast_id')
+    .lean();
 
-  if (!email) {
-    logger.warn({ event }, 'Sender.net bounce webhook without a recipient address');
-    return;
+  if (first) {
+    await Broadcast.updateOne({ _id: first.broadcast_id }, { $inc: { [`stats.${field}`]: 1 } });
+  } else {
+    await BroadcastRecipient.updateOne({ _id: recipientId }, { $inc: { [count]: 1 } });
   }
-  // A soft bounce (full mailbox, greylisting) isn't a dead address
-  if (bounceType.includes('soft')) return;
+};
 
-  if (messageId) {
-    const recipient = await BroadcastRecipient.findOneAndUpdate(
-      { message_id: messageId, status: { $ne: 'bounced' } },
-      { $set: { status: 'bounced' } }
-    ).lean();
-    if (recipient) {
-      await Broadcast.updateOne({ _id: recipient.broadcast_id }, { $inc: { 'stats.bounced': 1 } });
-    } else {
-      await TriggerRun.updateOne({ message_id: messageId }, { $set: { error: 'Hard bounce' } });
-    }
-  }
+export const recordBroadcastOpen = (recipientId: string): Promise<void> => recordFirst(recipientId, 'opened');
 
-  // A hard bounce means the address is dead everywhere
-  await optOutAddresses([email], 'bounced');
+/** A click proves the email was opened, even when the mail app blocked the tracking image */
+export const recordBroadcastClick = async (recipientId: string): Promise<void> => {
+  await recordFirst(recipientId, 'clicked');
+  const unopened = await BroadcastRecipient.findOneAndUpdate(
+    { _id: recipientId, opened_at: null },
+    { $set: { opened_at: new Date() } }
+  )
+    .select('broadcast_id')
+    .lean();
+  if (unopened) await Broadcast.updateOne({ _id: unopened.broadcast_id }, { $inc: { 'stats.opened': 1 } });
 };
 
 /**
- * POST /api/webhooks/sender?secret= — Sender.net delivers bounces/new events here
+ * GET /public/email/o/:token — the tracking image. Always returns the GIF, even for
+ * a bad token, so a broken image never shows in someone's email.
  */
-export const handleSenderWebhook = async (req: Request, res: Response): Promise<void> => {
-  const secret = typeof req.query.secret === 'string' ? req.query.secret : '';
-  if (!config.SENDER_WEBHOOK_SECRET || !timingSafeEqual(secret, config.SENDER_WEBHOOK_SECRET)) {
-    res.status(403).json({ status: false, message: 'Invalid secret' });
+export const trackOpen = async (req: Request, res: Response): Promise<void> => {
+  const recipientId = verifyTrackingToken(String(req.params.token ?? '').replace(/\.gif$/i, ''));
+  if (recipientId) {
+    await recordBroadcastOpen(recipientId).catch((error) => logger.warn({ err: error }, 'Failed to record email open'));
+  }
+  res
+    .set({
+      'Content-Type': 'image/gif',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+      Pragma: 'no-cache',
+      Expires: '0'
+    })
+    .send(TRACKING_PIXEL);
+};
+
+/**
+ * GET /public/email/c/:token?u=&s= — record a click, then send the reader on to the
+ * real link. The link must carry a valid signature, so this can't be used as an
+ * open redirect; a bad token still redirects, so the reader never hits a dead end.
+ */
+export const trackClick = async (req: Request, res: Response): Promise<void> => {
+  const url = typeof req.query.u === 'string' ? req.query.u : '';
+  const signature = typeof req.query.s === 'string' ? req.query.s : '';
+  if (!/^https?:\/\//i.test(url) || !verifyLinkSignature(url, signature)) {
+    res.status(400).type('html').send(page('Invalid link', '<h1>Invalid link</h1><p>This link is invalid or incomplete.</p>'));
     return;
   }
 
-  try {
-    const body = req.body as unknown;
-    const events = Array.isArray(body) ? body : [body];
-    for (const event of events) await applySenderBounce(event as Record<string, any>);
-    res.json({ status: true });
-  } catch (error) {
-    handleError(res, error, 'Failed to process webhook');
+  const recipientId = verifyTrackingToken(String(req.params.token ?? ''));
+  if (recipientId) {
+    await recordBroadcastClick(recipientId).catch((error) => logger.warn({ err: error }, 'Failed to record email click'));
   }
+  res.redirect(302, url);
 };

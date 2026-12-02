@@ -152,7 +152,12 @@ app.use(
 );
 
 if (config.SWAGGER_ENABLED) {
-  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+  app.use(
+    '/api-docs',
+    swaggerUi.serve,
+    // Sections start collapsed and the filter box searches section names (e.g. "Automations")
+    swaggerUi.setup(swaggerSpec, { swaggerOptions: { docExpansion: 'none', filter: true } })
+  );
 }
 
 /** Health check endpoint */

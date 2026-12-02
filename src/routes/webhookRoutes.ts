@@ -1,6 +1,5 @@
 import { Router, type Router as RouterType } from 'express';
 import { handleUnipileWebhook } from '../controllers/unipileWebhookController';
-import { handleSenderWebhook } from '../controllers/emailEventsController';
 
 const router: RouterType = Router();
 
@@ -44,17 +43,5 @@ const router: RouterType = Router();
  *                   example: true
  */
 router.post('/unipile', handleUnipileWebhook);
-
-/**
- * @swagger
- * /api/webhooks/sender:
- *   post:
- *     tags: [Broadcasts]
- *     summary: Sender.net bounces/new webhook
- *     description: Requires ?secret= matching SENDER_WEBHOOK_SECRET. Hard bounces opt the address out of further email.
- *     parameters:
- *       - { in: query, name: secret, required: true, schema: { type: string } }
- */
-router.post('/sender', handleSenderWebhook);
 
 export default router;

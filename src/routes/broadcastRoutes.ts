@@ -128,6 +128,12 @@ router.use(authenticate);
  *             bounced: { type: integer }
  *             complained: { type: integer }
  *             skipped: { type: integer }
+ *             opened: { type: integer, description: Unique recipients who opened (a click also counts as an open) }
+ *             clicked: { type: integer, description: Unique recipients who clicked a link }
+ *             delivered: { type: integer, description: sent minus bounced }
+ *             open_rate: { type: number, description: 'opened / delivered, as a percentage (e.g. 42.5)' }
+ *             click_rate: { type: number, description: 'clicked / delivered, as a percentage' }
+ *             click_to_open_rate: { type: number, description: 'clicked / opened, as a percentage' }
  *         error: { type: string, nullable: true }
  *         created_by:
  *           type: object
@@ -344,12 +350,13 @@ router.post('/:id/test', MANAGE, sendTestBroadcast);
  *       - bearerAuth: []
  *     parameters:
  *       - { in: query, name: status, schema: { type: string, enum: [queued, sending, sent, failed, bounced, complained, skipped] } }
+ *       - { in: query, name: engagement, schema: { type: string, enum: [opened, clicked, not_opened] }, description: 'not_opened = delivered but never opened' }
  *       - { in: query, name: search, schema: { type: string } }
  *       - { in: query, name: page, schema: { type: integer } }
  *       - { in: query, name: limit, schema: { type: integer } }
  *     responses:
  *       200:
- *         description: 'data: { data: [{ id, contact_id, name, email, status, error, sent_at }], total, page, limit, total_pages }'
+ *         description: 'data: { data: [{ id, contact_id, name, email, status, error, sent_at, opened_at, open_count, clicked_at, click_count }], total, page, limit, total_pages }'
  */
 router.get('/:id/recipients', listBroadcastRecipients);
 

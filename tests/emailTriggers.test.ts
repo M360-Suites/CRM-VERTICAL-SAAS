@@ -161,7 +161,7 @@ describe('processTriggerRun', () => {
     await expect(processTriggerRun(run)).resolves.toEqual({ status: 'failed', error: 'Throttling' });
   });
 
-  it('puts the run back in the queue when Sender.net rate limits', async () => {
+  it('puts the run back in the queue when Ensend rate limits', async () => {
     const { EmailRateLimitError } = jest.requireMock('../src/utils/ensendMailer');
     dealModel.findOne.mockReturnValue(populatedDeal());
     sendEmail.mockRejectedValueOnce(new EmailRateLimitError());

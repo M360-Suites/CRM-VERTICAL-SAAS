@@ -1152,7 +1152,6 @@ Bulk email to contacts through Ensend (batches of 250), with per-contact history
 |--------|----------|-------------|
 | GET | /public/email/unsubscribe?token= | Confirmation page linked from every email |
 | POST | /public/email/unsubscribe?token= | Opts the contact out (also RFC 8058 one-click from Gmail/Yahoo) |
-| POST | /api/webhooks/sender?secret= | Sender.net `bounces/new` webhook: hard bounces opt the address out in every org and mark the broadcast recipient `bounced` |
 
 Contacts carry `email_opt_out`, `email_opt_out_reason` (`unsubscribed` / `bounced` / `complained`) and `email_opt_out_at`.
 
@@ -1163,13 +1162,12 @@ Contacts carry `email_opt_out`, `email_opt_out_reason` (`unsubscribed` / `bounce
 | `ENSEND_SECRET` | yes | Ensend project secret (the server won't start without it) |
 | `ENSEND_MAIL` | yes, in production | Verified Ensend sender address. Falls back to a shared Ensend address |
 | `ENSEND_NAME` | no | Fallback sender name (the organization's name is used when known) |
-| `SENDER_WEBHOOK_SECRET` | only for the legacy Sender.net bounce webhook | Random string; the webhook URL must carry it as `?secret=` |
 | `EMAIL_MAX_SEND_RATE` | no | Emails/second (default 5). A `429` from Ensend pauses sending for a minute and re-queues |
 | `EMAIL_DISPATCH_INTERVAL_SECONDS` | no | Queue poll interval (default 30) |
-| `BACKEND_URL` | yes | Public API URL, used to build unsubscribe links |
+| `BACKEND_URL` | yes | Public API URL, used to build unsubscribe links and open/click tracking |
 | `CLOUDINARY_*` | yes | Also used for `/email-images` (stored under `crm/email-images/<organization id>`) |
 
-**Known gap: Ensend bounces and complaints are not recorded yet.** Ensend's public docs don't describe outbound webhooks (event names, payload or signing), so there is no Ensend webhook endpoint. Until there is, only unsubscribes (and the legacy Sender.net webhook) populate the suppression list.
+**Known gap: Ensend bounces and complaints are not recorded yet.** Ensend's public docs don't describe outbound webhooks (event names, payload or signing), so there is no Ensend webhook endpoint. Until there is, only unsubscribes populate the suppression list. All email — system emails, automations and broadcasts — is sent through Ensend.
 
 ---
 

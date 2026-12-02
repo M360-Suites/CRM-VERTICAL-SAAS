@@ -20,8 +20,12 @@ router.use(authenticate);
 /**
  * @swagger
  * tags:
- *   - name: Email Triggers
+ *   - name: Automations
  *     description: |
+ *       **All automation endpoints live under `/email-triggers`** (an automation is stored as an
+ *       "email trigger"). Build the automations screen from these: list/create/edit/pause/delete,
+ *       the events dropdown (`GET /email-triggers/events`) and the send history (`/runs`).
+ *
  *       User-configured automations — when a deal event happens, email a template to the deal's
  *       contact or owner. Emails are sent through **Ensend** by the background email dispatcher
  *       (throttled to EMAIL_MAX_SEND_RATE per second). If ENSEND_SECRET is not set, runs stay
@@ -151,7 +155,7 @@ router.use(authenticate);
  * @swagger
  * /email-triggers:
  *   get:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: List triggers
  *     security:
  *       - bearerAuth: []
@@ -169,7 +173,7 @@ router.use(authenticate);
  *                 status: { type: boolean, example: true }
  *                 data: { type: array, items: { $ref: '#/components/schemas/EmailTrigger' } }
  *   post:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: Create a trigger (admin)
  *     security:
  *       - bearerAuth: []
@@ -234,7 +238,7 @@ router.post('/', MANAGE, createTrigger);
  * @swagger
  * /email-triggers/events:
  *   get:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: Events a trigger can listen for
  *     security:
  *       - bearerAuth: []
@@ -262,7 +266,7 @@ router.get('/events', listTriggerEvents);
  * @swagger
  * /email-triggers/runs:
  *   get:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: Send history across all triggers
  *     security:
  *       - bearerAuth: []
@@ -290,7 +294,7 @@ router.get('/runs', listTriggerRuns);
  *       schema:
  *         type: string
  *   get:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: Get a trigger
  *     security:
  *       - bearerAuth: []
@@ -307,7 +311,7 @@ router.get('/runs', listTriggerRuns);
  *       400: { description: Invalid trigger ID }
  *       404: { description: Trigger not found }
  *   patch:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: Update a trigger, including is_active to pause/resume (admin)
  *     description: Send only the fields to change. Switching event away from deal.stage_entered clears the stage.
  *     security:
@@ -343,7 +347,7 @@ router.get('/runs', listTriggerRuns);
  *       403: { description: Admins only }
  *       404: { description: Trigger not found }
  *   delete:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: Delete a trigger; its pending sends are skipped (admin)
  *     security:
  *       - bearerAuth: []
@@ -367,7 +371,7 @@ router.delete('/:id', MANAGE, deleteTrigger);
  *       schema:
  *         type: string
  *   get:
- *     tags: [Email Triggers]
+ *     tags: [Automations]
  *     summary: Send history for one trigger
  *     security:
  *       - bearerAuth: []

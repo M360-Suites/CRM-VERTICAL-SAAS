@@ -274,11 +274,9 @@ router.post('/', authenticate, authorize('admin'), validateBody({
  *       200:
  *         description: User updated successfully
  *       400:
- *         description: You cannot deactivate yourself or change your own role
+ *         description: Invalid input, or you tried to deactivate yourself or change your own role
  *       409:
  *         description: The organization owner cannot be deactivated or moved off the admin role
- *       400:
- *         description: Invalid input
  *       404:
  *         description: User not found
  */

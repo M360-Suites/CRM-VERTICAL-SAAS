@@ -61,8 +61,6 @@ const config = {
   GOOGLE_ADS_API_VERSION: process.env.GOOGLE_ADS_API_VERSION || 'v25',
   MIDLINE_API_KEY: process.env.MIDLINE_API_KEY,
   MIDLINE_SERVICE_NAME: process.env.MIDLINE_SERVICE_NAME ?? 'crm-backend',
-  /** Legacy Sender.net bounce webhook (sending now goes through Ensend) */
-  SENDER_WEBHOOK_SECRET: process.env.SENDER_WEBHOOK_SECRET,
   EMAIL_MAX_SEND_RATE: Number(process.env.EMAIL_MAX_SEND_RATE) > 0 ? Number(process.env.EMAIL_MAX_SEND_RATE) : 5,
   EMAIL_DISPATCH_INTERVAL_SECONDS:
     Number(process.env.EMAIL_DISPATCH_INTERVAL_SECONDS) > 0 ? Number(process.env.EMAIL_DISPATCH_INTERVAL_SECONDS) : 30

@@ -780,4 +780,63 @@ const options: swaggerJsdoc.Options = {
   apis: routeDocsGlobs,
 };
 
-export const swaggerSpec = swaggerJsdoc(options);
+/**
+ * Order of the sections in /api-docs, roughly following the app: sign-in and team,
+ * CRM records, pipeline, then email (automations, templates, broadcasts), revenue
+ * and reporting, files and integrations, and public/webhook endpoints last.
+ * Descriptions written next to the routes win; these fill in the rest.
+ */
+const TAG_ORDER: Array<[name: string, description: string]> = [
+  ['Auth', 'Sign up, verify email, log in/out, password reset'],
+  ['Users', 'Team members and invitations (admin only)'],
+  ['Organization', 'Organization settings: API keys, lead assignment mode, sites'],
+  ['Contacts', 'People in the CRM'],
+  ['Companies', 'Companies contacts and deals belong to'],
+  ['Deals', ''],
+  ['Pipeline', ''],
+  ['Stage Messages', ''],
+  ['Tasks', 'To-dos and reminders'],
+  ['Automations', ''],
+  ['Email Templates', ''],
+  ['Broadcasts', 'Bulk email, open/click tracking, unsubscribe links, suppressions and email images'],
+  ['Email Sync', 'Connected Gmail inbox sync'],
+  ['AI Email Writer', 'AI-drafted emails'],
+  ['Revenue Ops', ''],
+  ['Analytics', ''],
+  ['Reports', ''],
+  ['Dashboard', 'Home dashboard figures'],
+  ['Notifications', 'In-app notifications'],
+  ['Folders', 'Document folders'],
+  ['Documents', 'Uploaded files'],
+  ['Social Accounts', 'Connected social and messaging accounts'],
+  ['Connections', 'Messaging connections'],
+  ['Integrations', 'Google Ads and other ad platforms'],
+  ['Public', 'Unauthenticated endpoints for websites and servers (API-key auth)'],
+  ['Webhooks', 'Inbound webhooks from third-party services']
+];
+
+/** Put tags in TAG_ORDER; any tag not listed keeps showing, at the end */
+const orderTags = (spec: any) => {
+  const documented = new Map<string, { name: string; description?: string }>(
+    (spec.tags ?? []).map((tag: { name: string; description?: string }) => [tag.name, tag])
+  );
+  const used = new Set<string>();
+  for (const operations of Object.values<any>(spec.paths ?? {})) {
+    for (const operation of Object.values<any>(operations)) {
+      for (const tag of operation?.tags ?? []) used.add(tag);
+    }
+  }
+
+  const ordered = TAG_ORDER.map(([name, description]) => ({
+    name,
+    ...(documented.get(name)?.description || description ? { description: documented.get(name)?.description || description } : {})
+  }));
+  const listed = new Set(TAG_ORDER.map(([name]) => name));
+  const extra = [...new Set([...documented.keys(), ...used])]
+    .filter((name) => !listed.has(name))
+    .map((name) => documented.get(name) ?? { name });
+
+  return { ...spec, tags: [...ordered, ...extra] };
+};
+
+export const swaggerSpec = orderTags(swaggerJsdoc(options));

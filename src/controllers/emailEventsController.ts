@@ -3,20 +3,15 @@
  *  - Unsubscribe links from broadcasts/triggers (GET shows a confirm page, POST opts out;
  *    POST also serves RFC 8058 one-click unsubscribe from mail clients)
  *  - Open and click tracking for broadcasts (tracking image + wrapped links)
- *  - Sender.net bounce webhooks (bounces/new)
  */
-import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Request, Response } from 'express';
-import config from '../config';
 import { logger } from '../config/logger';
-import { Contact, type EmailOptOutReason } from '../models/Contact';
+import { Contact } from '../models/Contact';
 import { BroadcastRecipient } from '../models/BroadcastRecipient';
 import { Broadcast } from '../models/Broadcast';
-import { TriggerRun } from '../models/TriggerRun';
 import { verifyUnsubscribeToken } from '../utils/emailTemplateRender';
 import { verifyLinkSignature, verifyTrackingToken } from '../utils/emailTracking';
-import { handleError } from '../utils/errorHandler';
 
 /* ---- Unsubscribe ---- */
 
@@ -160,88 +155,4 @@ export const trackClick = async (req: Request, res: Response): Promise<void> => 
     await recordBroadcastClick(recipientId).catch((error) => logger.warn({ err: error }, 'Failed to record email click'));
   }
   res.redirect(302, url);
-};
-
-/* ---- Sender.net bounce webhook ---- */
-
-const timingSafeEqual = (a: string, b: string): boolean => {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  return left.length === right.length && crypto.timingSafeEqual(left, right);
-};
-
-const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-const optOutAddresses = async (
-  emails: string[],
-  reason: EmailOptOutReason,
-  organizationId?: mongoose.Types.ObjectId
-): Promise<void> => {
-  for (const email of emails) {
-    await Contact.updateMany(
-      {
-        email: { $regex: `^${escapeRegex(email.trim())}$`, $options: 'i' },
-        email_opt_out: { $ne: true },
-        ...(organizationId ? { organization_id: organizationId } : {})
-      },
-      { $set: { email_opt_out: true, email_opt_out_reason: reason, email_opt_out_at: new Date() } }
-    );
-  }
-};
-
-const firstString = (...values: unknown[]): string | undefined =>
-  values.find((value): value is string => typeof value === 'string' && value.trim() !== '');
-
-/**
- * Apply one Sender.net bounce event. Sender doesn't publish the bounces/new
- * schema, so the address, email id and bounce type are read from the fields
- * its other payloads use, at the top level or under `data`.
- */
-export const applySenderBounce = async (event: Record<string, any>): Promise<void> => {
-  const data: Record<string, any> = event?.data && typeof event.data === 'object' ? event.data : event ?? {};
-  const email = firstString(data.email, data.recipient, data.to?.email, data.subscriber?.email, event?.email);
-  const messageId = firstString(data.emailId, data.email_id, data.message_id, event?.emailId);
-  const bounceType = firstString(data.bounce_type, data.type, data.status?.email)?.toLowerCase() ?? '';
-
-  if (!email) {
-    logger.warn({ event }, 'Sender.net bounce webhook without a recipient address');
-    return;
-  }
-  // A soft bounce (full mailbox, greylisting) isn't a dead address
-  if (bounceType.includes('soft')) return;
-
-  if (messageId) {
-    const recipient = await BroadcastRecipient.findOneAndUpdate(
-      { message_id: messageId, status: { $ne: 'bounced' } },
-      { $set: { status: 'bounced' } }
-    ).lean();
-    if (recipient) {
-      await Broadcast.updateOne({ _id: recipient.broadcast_id }, { $inc: { 'stats.bounced': 1 } });
-    } else {
-      await TriggerRun.updateOne({ message_id: messageId }, { $set: { error: 'Hard bounce' } });
-    }
-  }
-
-  // A hard bounce means the address is dead everywhere
-  await optOutAddresses([email], 'bounced');
-};
-
-/**
- * POST /api/webhooks/sender?secret= — Sender.net delivers bounces/new events here
- */
-export const handleSenderWebhook = async (req: Request, res: Response): Promise<void> => {
-  const secret = typeof req.query.secret === 'string' ? req.query.secret : '';
-  if (!config.SENDER_WEBHOOK_SECRET || !timingSafeEqual(secret, config.SENDER_WEBHOOK_SECRET)) {
-    res.status(403).json({ status: false, message: 'Invalid secret' });
-    return;
-  }
-
-  try {
-    const body = req.body as unknown;
-    const events = Array.isArray(body) ? body : [body];
-    for (const event of events) await applySenderBounce(event as Record<string, any>);
-    res.json({ status: true });
-  } catch (error) {
-    handleError(res, error, 'Failed to process webhook');
-  }
 };

@@ -27,6 +27,9 @@ export interface IBroadcastStats {
   bounced: number;
   complained: number;
   skipped: number;
+  /** Unique recipients who opened / clicked at least once */
+  opened: number;
+  clicked: number;
 }
 
 export interface IBroadcast extends Document {
@@ -91,7 +94,9 @@ const BroadcastSchema = new Schema<IBroadcast>(
       failed: { type: Number, default: 0 },
       bounced: { type: Number, default: 0 },
       complained: { type: Number, default: 0 },
-      skipped: { type: Number, default: 0 }
+      skipped: { type: Number, default: 0 },
+      opened: { type: Number, default: 0 },
+      clicked: { type: Number, default: 0 }
     },
     error: { type: String },
     ensend_ref: { type: String },

@@ -24,6 +24,7 @@ import {
   type EnsendTemplate
 } from '../utils/ensendMailer';
 import { buildMergeValues, buildUnsubscribeUrl, prepareTemplateHtml } from '../utils/emailTemplateRender';
+import { TRACKING_TOKEN_KEY, addBroadcastTracking, createTrackingToken } from '../utils/emailTracking';
 
 const INSERT_CHUNK = 500;
 
@@ -216,7 +217,9 @@ const loadSendContext = async (broadcastId: mongoose.Types.ObjectId): Promise<Br
       broadcast.sent_by ? User.findById(broadcast.sent_by).select('email').lean() : Promise.resolve(null)
     ]);
     // Unsubscribe links need BACKEND_URL; without it the footer is left out (as before)
-    const html = prepareTemplateHtml({ ...broadcast, html: broadcast.html ?? '' }, { withUnsubscribe: Boolean(config.BACKEND_URL) });
+    const prepared = prepareTemplateHtml({ ...broadcast, html: broadcast.html ?? '' }, { withUnsubscribe: Boolean(config.BACKEND_URL) });
+    // Open/click tracking points at our public endpoints, so it also needs BACKEND_URL
+    const html = config.BACKEND_URL ? addBroadcastTracking(prepared, config.BACKEND_URL) : prepared;
     value = {
       broadcast,
       template: toEnsendTemplate(broadcast.subject ?? '', html),
@@ -313,12 +316,15 @@ export const sendNextBroadcastBatch = async (): Promise<number> => {
         continue;
       }
 
-      const values = buildMergeValues({
-        contact,
-        company: contact.company_id as unknown as { name?: string } | null,
-        organization: { name: context.organizationName },
-        unsubscribe_url: buildUnsubscribeUrl(String(contact._id))
-      });
+      const values = {
+        ...buildMergeValues({
+          contact,
+          company: contact.company_id as unknown as { name?: string } | null,
+          organization: { name: context.organizationName },
+          unsubscribe_url: buildUnsubscribeUrl(String(contact._id))
+        }),
+        [TRACKING_TOKEN_KEY]: createTrackingToken(String(recipient._id))
+      };
       batch.push({ address: recipient.email, name: recipient.name, variables: context.template.variablesFor(values) });
       eligibleIds.push(recipient._id as mongoose.Types.ObjectId);
     }

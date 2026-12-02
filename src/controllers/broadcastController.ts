@@ -24,6 +24,8 @@ const MAX_TEST_RECIPIENTS = 5;
 const MAX_AUDIENCE_IDS = 10_000;
 const BROADCAST_STATUSES = ['draft', 'scheduled', 'sending', 'sent', 'cancelled', 'failed'] as const;
 const RECIPIENT_STATUSES = ['queued', 'sending', 'sent', 'failed', 'bounced', 'complained', 'skipped'] as const;
+/** not_opened = delivered (status sent) but never opened */
+const ENGAGEMENT_FILTERS = ['opened', 'clicked', 'not_opened'] as const;
 const TEMPERATURES: readonly Temperature[] = ['hot', 'warm', 'cold'];
 
 const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -149,6 +151,33 @@ const missingContent = (broadcast: { subject?: string | null; html?: string | nu
   return missing.length ? `Add ${missing.join(' and ')} before sending` : null;
 };
 
+const percent = (part: number, whole: number): number => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
+
+/**
+ * Stats plus engagement rates, as percentages with one decimal.
+ * Rates are out of delivered emails (sent minus bounced); click-to-open is out of opens.
+ */
+export const broadcastStats = (stats: any = {}) => {
+  const counts = {
+    total: stats.total ?? 0,
+    sent: stats.sent ?? 0,
+    failed: stats.failed ?? 0,
+    bounced: stats.bounced ?? 0,
+    complained: stats.complained ?? 0,
+    skipped: stats.skipped ?? 0,
+    opened: stats.opened ?? 0,
+    clicked: stats.clicked ?? 0
+  };
+  const delivered = Math.max(counts.sent - counts.bounced, 0);
+  return {
+    ...counts,
+    delivered,
+    open_rate: percent(counts.opened, delivered),
+    click_rate: percent(counts.clicked, delivered),
+    click_to_open_rate: percent(counts.clicked, counts.opened)
+  };
+};
+
 const serializeBroadcast = (broadcast: any, withContent = false) => ({
   id: broadcast._id,
   name: broadcast.name,
@@ -161,7 +190,7 @@ const serializeBroadcast = (broadcast: any, withContent = false) => ({
   scheduled_at: broadcast.scheduled_at ?? null,
   started_at: broadcast.started_at ?? null,
   completed_at: broadcast.completed_at ?? null,
-  stats: broadcast.stats,
+  stats: broadcastStats(broadcast.stats),
   error: broadcast.error ?? null,
   created_by: broadcast.created_by
     ? { id: broadcast.created_by._id ?? broadcast.created_by, display_name: broadcast.created_by.display_name ?? null }
@@ -593,6 +622,10 @@ export const listBroadcastRecipients = async (req: AuthRequest, res: Response): 
     const filter: Record<string, unknown> = { broadcast_id: id, organization_id: organizationId };
     const status = optionalEnum(req.query.status, RECIPIENT_STATUSES);
     if (status) filter.status = status;
+    const engagement = optionalEnum(req.query.engagement, ENGAGEMENT_FILTERS);
+    if (engagement === 'opened') filter.opened_at = { $ne: null };
+    if (engagement === 'clicked') filter.clicked_at = { $ne: null };
+    if (engagement === 'not_opened') Object.assign(filter, { status: 'sent', opened_at: null });
     const search = optionalString(req.query.search, 100);
     if (search) {
       const pattern = { $regex: escapeRegex(search), $options: 'i' };
@@ -615,7 +648,11 @@ export const listBroadcastRecipients = async (req: AuthRequest, res: Response): 
           email: recipient.email,
           status: recipient.status,
           error: recipient.error ?? null,
-          sent_at: recipient.sent_at ?? null
+          sent_at: recipient.sent_at ?? null,
+          opened_at: recipient.opened_at ?? null,
+          open_count: recipient.open_count ?? 0,
+          clicked_at: recipient.clicked_at ?? null,
+          click_count: recipient.click_count ?? 0
         })),
         total,
         page,

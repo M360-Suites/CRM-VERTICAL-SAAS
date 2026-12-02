@@ -18,6 +18,12 @@ export interface IBroadcastRecipient extends Document {
   claim_id?: string;
   error?: string;
   sent_at?: Date;
+  /** First time the tracking image loaded (or a link was clicked) */
+  opened_at?: Date | null;
+  open_count: number;
+  /** First tracked link click */
+  clicked_at?: Date | null;
+  click_count: number;
   created_at: Date;
   updated_at: Date;
 }
@@ -37,7 +43,11 @@ const BroadcastRecipientSchema = new Schema<IBroadcastRecipient>(
     message_id: { type: String },
     claim_id: { type: String },
     error: { type: String },
-    sent_at: { type: Date }
+    sent_at: { type: Date },
+    opened_at: { type: Date, default: null },
+    open_count: { type: Number, default: 0 },
+    clicked_at: { type: Date, default: null },
+    click_count: { type: Number, default: 0 }
   },
   {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' }

@@ -86,7 +86,15 @@ export const startEmailDispatchService = (): void => {
   }
 
   if (!config.BACKEND_URL) {
-    logger.warn('BACKEND_URL not set — broadcast and trigger emails will go out without unsubscribe links');
+    logger.warn(
+      'BACKEND_URL not set — broadcast and trigger emails will go out without unsubscribe links, ' +
+        'and broadcasts without open/click tracking (open and click rates will stay at 0)'
+    );
+  } else if (/^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(config.BACKEND_URL)) {
+    logger.warn(
+      { backendUrl: config.BACKEND_URL },
+      'BACKEND_URL points at this machine — recipients cannot reach the open/click tracking or unsubscribe links'
+    );
   }
 
   void runEmailDispatch();

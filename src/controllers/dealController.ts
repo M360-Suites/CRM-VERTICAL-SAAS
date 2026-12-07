@@ -1284,6 +1284,18 @@ export const bulkImportDeals = async (req: AuthRequest, res: Response): Promise<
       const created = await Deal.insertMany(validDeals);
       imported = created.length;
 
+      // Imported deals fire the same email triggers as deals created in the UI.
+      // Not awaited so a large import isn't slowed down; queueDealTriggers logs its own
+      // errors, and the catch makes sure a queueing failure can never fail the import.
+      for (const deal of created) {
+        queueDealTriggers({
+          organizationId,
+          dealId: deal._id as mongoose.Types.ObjectId,
+          stageId: deal.stage_id as mongoose.Types.ObjectId | undefined,
+          isNew: true
+        }).catch(() => undefined);
+      }
+
       if (ownerId) {
         await Activity.insertMany(
           created.map((deal) => ({

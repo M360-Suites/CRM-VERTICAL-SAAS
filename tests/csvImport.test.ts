@@ -8,7 +8,7 @@ const COMPANY_ID = '607f1f77bcf86cd799439004';
 const CONTACT_ID = '607f1f77bcf86cd799439005';
 
 jest.mock('../src/config', () => ({ __esModule: true, default: { JWT_SECRET: 'test-secret' } }));
-jest.mock('../src/services/triggerService', () => ({ queueDealTriggers: jest.fn() }));
+jest.mock('../src/services/triggerService', () => ({ queueDealTriggers: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../src/services/socketService', () => ({ emitNotification: jest.fn(), emitDealStageChanged: jest.fn() }));
 jest.mock('../src/services/dealAssignmentService', () => ({ assignDealOwner: jest.fn() }));
 
@@ -38,6 +38,7 @@ import { Company } from '../src/models/Company';
 import { Deal } from '../src/models/Deal';
 import { Pipeline, PipelineStage } from '../src/models/Pipeline';
 import { normalizeHeader, parseImportCsv } from '../src/utils/csvImport';
+import { queueDealTriggers } from '../src/services/triggerService';
 
 const app = express();
 app.use(express.json());
@@ -319,6 +320,44 @@ describe('POST /deals/bulk-import', () => {
       ['Upsell', 'open'],
       ['Renewal', 'won']
     ]);
+  });
+
+  it('queues email triggers once for every imported deal, and none for failed or skipped rows', async () => {
+    (Deal.find as jest.Mock).mockReturnValue(query([{ title: 'Renewal' }]));
+
+    const response = await upload(
+      '/deals/bulk-import',
+      ['title,value,stage', 'Upsell,100,', 'Renewal,50,', ',10,', 'Bad,lots,', 'Big win,900,closed won'].join('\n')
+    );
+
+    expect(response.body.data).toMatchObject({ imported: 2, failed: 2, skipped: 1 });
+    expect(queueDealTriggers).toHaveBeenCalledTimes(2);
+    expect(queueDealTriggers).toHaveBeenCalledWith({
+      organizationId: expect.anything(),
+      dealId: 'id-0',
+      stageId: LEAD_STAGE_ID,
+      isNew: true
+    });
+    expect(queueDealTriggers).toHaveBeenCalledWith({
+      organizationId: expect.anything(),
+      dealId: 'id-1',
+      stageId: WON_STAGE_ID,
+      isNew: true
+    });
+  });
+
+  it('still imports successfully when queueing triggers fails', async () => {
+    (queueDealTriggers as jest.Mock).mockRejectedValueOnce(new Error('queue down'));
+
+    const response = await upload('/deals/bulk-import', 'title\nUpsell\n');
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.imported).toBe(1);
+  });
+
+  it('queues no triggers when no deal is valid', async () => {
+    await upload('/deals/bulk-import', 'title,value\n,10\nBad,lots\n');
+    expect(queueDealTriggers).not.toHaveBeenCalled();
   });
 
   it('does not create contacts unless create_contacts is set', async () => {

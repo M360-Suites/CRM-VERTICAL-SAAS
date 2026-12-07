@@ -266,7 +266,7 @@ export const sendNewLeadEmail = async (
     lead_source: input.source?.trim() || 'Web capture',
     lead_intent_score: score,
     lead_intent_label: intentLabel(score),
-    lead_url: input.leadUrl ?? `${getFrontendUrl()}/revenue-engine`
+    lead_url: input.leadUrl ?? `${getFrontendUrl()}/contacts`
   };
 
   const results = await Promise.allSettled(

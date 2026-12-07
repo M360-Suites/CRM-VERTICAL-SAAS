@@ -8,6 +8,7 @@ import { RoutingRule } from '../models/RoutingRule';
 import { AD_PLATFORMS, AdPlatform } from '../models/AdConnector';
 import { emitNotification } from './socketService';
 import { logger } from '../config/logger';
+import { newLeadPath } from '../utils/frontend';
 
 export const ROUTABLE_ROLES = ['sales_rep', 'sales_manager', 'admin'];
 
@@ -207,7 +208,7 @@ export const routeNewLead = async (
           deal_id: options.dealId?.toString() ?? null,
           intent_score: intentScore,
           rule: rule?.name ?? null,
-          link: '/revenue-engine'
+          link: newLeadPath({ contactId: contact._id, dealId: options.dealId })
         }
       });
       emitNotification(ownerId.toString(), { provider: 'internal', title, createdAt: new Date() });

@@ -9,6 +9,7 @@ import { User } from '../models/User';
 import { generateLeadTitle } from '../utils/groq';
 import { emitNotification } from '../services/socketService';
 import { sendNewLeadEmail } from '../utils/email';
+import { getFrontendUrl, newLeadPath } from '../utils/frontend';
 import { logger } from '../config/logger';
 import { PublicKeyRequest } from '../middleware/publicAuth';
 import { routeNewLead } from '../services/leadRoutingService';
@@ -145,7 +146,8 @@ const notifyAdminsOfNewLead = async (
           phone: lead.phone || null,
           source: lead.source || 'web-capture',
           company: lead.company || null,
-          custom_fields: lead.custom_fields ?? {}
+          custom_fields: lead.custom_fields ?? {},
+          link: newLeadPath(lead)
         }
       }))
     );
@@ -176,7 +178,8 @@ const notifyAdminsOfNewLead = async (
         source: lead.source,
         value: lead.value,
         currency: lead.currency,
-        intentScore: lead.intentScore
+        intentScore: lead.intentScore,
+        leadUrl: `${getFrontendUrl()}${newLeadPath(lead)}`
       }
     );
   } catch (error) {

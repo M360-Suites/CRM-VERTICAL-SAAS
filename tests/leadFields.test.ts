@@ -24,6 +24,21 @@ describe('resolveLeadFields', () => {
     expect(resolveLeadFields([{ [key]: '0801 234 5678' }]).phone).toBe('0801 234 5678');
   });
 
+  it.each([
+    [{ phone: { countryCode: '+234', number: '08012345678' } }, '+234 8012345678'],
+    [{ phone: { dialCode: '1', phoneNumber: '5551234567' } }, '+1 5551234567'],
+    [{ phone: { full: '+447700900123' } }, '+447700900123'],
+    [{ phone: ['+2348012345678'] }, '+2348012345678'],
+    [{ fields: { 'Phone No.': '0801 234 5678' } }, '0801 234 5678'],
+    [{ contact: '+234 801 234 5678' }, '+234 801 234 5678']
+  ])('finds the phone in %j', (body, expected) => {
+    expect(resolveLeadFields([body]).phone).toBe(expected);
+  });
+
+  it('does not mistake a budget for a phone', () => {
+    expect(resolveLeadFields([{ budget: '05000000', bedrooms: '3' }]).phone).toBeUndefined();
+  });
+
   it('looks inside customFields', () => {
     const body = { customFields: { Email: 'a@b.io', Mobile: '+1 555 123 4567', firstName: 'Linus', lastName: 'T' } };
     const out = resolveLeadFields([body, body.customFields]);

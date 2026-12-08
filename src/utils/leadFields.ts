@@ -43,12 +43,36 @@ const cleanEmail = (value: unknown): string | undefined => {
   return text && EMAIL_PATTERN.test(text) ? text : undefined;
 };
 
+const PHONE_PARTS = ['full', 'fullnumber', 'international', 'e164', 'formatted', 'number', 'phone', 'phonenumber', 'mobile', 'tel', 'value', 'national'];
+const COUNTRY_CODE_PARTS = ['countrycode', 'dialcode', 'code', 'prefix', 'country'];
+
 const cleanPhone = (value: unknown): string | undefined => {
+  // Phone widgets often send an array or an object like { countryCode: '+234', number: '8012345678' }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = cleanPhone(item);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (isPlainObject(value)) {
+    const entries = Object.entries(value).map(([key, part]) => [normalizeKey(key), part] as const);
+    const get = (keys: string[]) => entries.find(([key]) => keys.includes(key))?.[1];
+    const number = toText(get(PHONE_PARTS));
+    if (!number) return undefined;
+    const code = toText(get(COUNTRY_CODE_PARTS));
+    const withCode = code && /^\+?\d{1,4}$/.test(code) && !number.startsWith('+') ? `${code.startsWith('+') ? code : `+${code}`} ${number.replace(/^0+/, '')}` : number;
+    return cleanPhone(withCode);
+  }
   const text = toText(value);
   if (!text) return undefined;
   const digits = text.replace(/\D/g, '');
-  return digits.length >= 7 && digits.length <= 15 ? text : undefined;
+  return digits.length >= 7 && digits.length <= 17 ? text : undefined;
 };
+
+/** A string that is plainly a phone number: starts with + or 0 and holds only digits and separators */
+const PHONE_LIKE = /^(\+|0)[\d\s().\-\/]{6,}$/;
+const NON_PHONE_KEYS = ['value', 'budget', 'amount', 'price', 'dealvalue', 'estimatedvalue', 'zip', 'zipcode', 'postcode', 'postalcode', 'id', 'key'];
 
 export interface ResolvedLeadFields {
   first_name?: string;
@@ -63,7 +87,11 @@ export interface ResolvedLeadFields {
  * @param sources - objects to search in priority order, e.g. the request body then its customFields
  */
 export const resolveLeadFields = (sources: unknown[]): ResolvedLeadFields => {
-  const objects = sources.filter(isPlainObject);
+  const direct = sources.filter(isPlainObject);
+  // Fields can also arrive one level down, e.g. { fields: { phone } } or { data: { phone } }
+  const nested = direct.flatMap((source) => Object.values(source).filter(isPlainObject))
+    .filter((obj) => !direct.includes(obj));
+  const objects = [...direct, ...nested];
   const usedKeys = new Set<string>();
 
   const find = (matches: (normalized: string) => boolean, clean: (value: unknown) => string | undefined) => {
@@ -97,7 +125,14 @@ export const resolveLeadFields = (sources: unknown[]): ResolvedLeadFields => {
     }
   }
 
-  const phone = find(isPhoneKey, cleanPhone);
+  let phone = find(isPhoneKey, cleanPhone);
+  // Last resort: a field under another name whose value is plainly a phone number
+  if (!phone) {
+    phone = find(
+      (key) => !NON_PHONE_KEYS.includes(key) && !isEmailKey(key),
+      (value) => (typeof value === 'string' && PHONE_LIKE.test(value.trim()) ? cleanPhone(value) : undefined)
+    );
+  }
 
   let first_name = find(inList(FIRST_NAME_KEYS), toText);
   let last_name = find(inList(LAST_NAME_KEYS), toText);

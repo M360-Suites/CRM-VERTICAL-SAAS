@@ -402,6 +402,7 @@ export const captureLead = async (req: PublicKeyRequest, res: Response): Promise
         first_name: contact.first_name,
         last_name: contact.last_name,
         email: contact.email,
+        phone: contact.phone,
         deal_id: deal?._id ?? null,
         deal_title: deal?.title ?? dealTitle,
         deal_value: deal ? deal.value ?? 0 : null,

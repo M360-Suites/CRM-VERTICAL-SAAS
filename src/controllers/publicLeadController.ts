@@ -6,7 +6,6 @@ import { Pipeline, PipelineStage } from '../models/Pipeline';
 import { Organization } from '../models/Organization';
 import { Notification } from '../models/Notification';
 import { User } from '../models/User';
-import { generateLeadTitle } from '../utils/groq';
 import { emitNotification } from '../services/socketService';
 import { sendNewLeadEmail } from '../utils/email';
 import { getFrontendUrl, newLeadPath } from '../utils/frontend';
@@ -20,6 +19,7 @@ import { extractCustomFields } from '../utils/customFields';
 import { handleError } from '../utils/errorHandler';
 import { Activity } from '../models/Activity';
 import { findDuplicateContact, findOpenDealForContact } from '../utils/duplicates';
+import { resolveLeadFields, buildLeadDealTitle } from '../utils/leadFields';
 
 interface LeadCaptureBody {
   name?: string;
@@ -214,8 +214,6 @@ export const captureLead = async (req: PublicKeyRequest, res: Response): Promise
       return undefined;
     };
 
-    const email = pick<string>('email');
-    const phone = pick<string>('phone');
     const company = pick<string>('company');
     const message = pick<string>('message');
     const summary = pick<string>('summary') ?? message;
@@ -223,6 +221,17 @@ export const captureLead = async (req: PublicKeyRequest, res: Response): Promise
     const temperature = pick<'hot' | 'warm' | 'cold'>('temperature');
     const rawTags = pick<string | string[]>('tags');
     const customFields = extractCustomFields(body, KNOWN_LEAD_FIELDS);
+
+    // Forms name these inputs many ways ("Email", "email_address", "Phone Number", "Full Name"...)
+    // and some nest them in customFields, so look them up by meaning rather than exact key
+    const resolved = resolveLeadFields([
+      body,
+      (body as Record<string, unknown>)?.customFields,
+      (body as Record<string, unknown>)?.custom_fields
+    ]);
+    const { email, phone } = resolved;
+    // Values used as the contact's name/email/phone aren't repeated as custom fields
+    for (const key of resolved.usedKeys) delete customFields[key];
     const pickCustom = (keys: string[]): unknown => {
       for (const key of keys) {
         const value = customFields[key];
@@ -243,22 +252,8 @@ export const captureLead = async (req: PublicKeyRequest, res: Response): Promise
         ? String(rawTags).split(',').map((tag) => tag.trim()).filter(Boolean)
         : [];
 
-    let first_name = pick<string>(...FIRST_NAME_FIELDS);
-    let last_name = pick<string>(...LAST_NAME_FIELDS);
-
-    if (!first_name || !last_name) {
-      const fullNameCandidate = pick<string>(...FULL_NAME_FIELDS);
-
-      logger.info({ fullNameCandidate, first_name, last_name }, 'Public lead capture — resolved name fields');
-
-      if (fullNameCandidate) {
-        const nameParts = String(fullNameCandidate).trim().split(/\s+/);
-        if (!first_name) first_name = nameParts[0];
-        if (!last_name) last_name = nameParts.slice(1).join(' ') || 'Lead';
-      }
-    } else {
-      logger.info({ first_name, last_name }, 'Public lead capture — explicit first/last received');
-    }
+    const { first_name, last_name } = resolved;
+    logger.info({ first_name, last_name, hasEmail: !!email, hasPhone: !!phone }, 'Public lead capture — resolved contact fields');
 
     if (!first_name && !last_name && !email && !phone) {
       res.status(400).json({
@@ -298,12 +293,13 @@ export const captureLead = async (req: PublicKeyRequest, res: Response): Promise
       });
     }
 
-    const dealTitle = await generateLeadTitle({
-      message,
-      first_name,
-      last_name,
+    // The deal is named after the person (falling back to company, email or phone)
+    const dealTitle = buildLeadDealTitle({
+      first_name: first_name ?? (isReturningLead && contact.first_name !== 'Unknown' ? contact.first_name : undefined),
+      last_name: last_name ?? (isReturningLead && contact.last_name !== 'Lead' ? contact.last_name : undefined),
       company,
-      source
+      email,
+      phone
     });
 
     let deal = null;

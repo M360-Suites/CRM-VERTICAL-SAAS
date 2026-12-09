@@ -56,6 +56,40 @@ describe('resolveLeadFields', () => {
     expect(out.phone).toBeUndefined();
   });
 
+  it('reads Elementor-style wrapped fields ({ value, type, title })', () => {
+    const body = {
+      fields: {
+        name: { id: 'name', type: 'text', title: 'Name', value: 'Ada Lovelace' },
+        email: { id: 'email', type: 'email', title: 'Email', value: 'Ada@Corp.com' },
+        phone: { id: 'phone', type: 'tel', title: 'Phone', value: '+234 801 234 5678' }
+      }
+    };
+    expect(resolveLeadFields([body])).toMatchObject({
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      email: 'ada@corp.com',
+      phone: '+234 801 234 5678'
+    });
+  });
+
+  it('reads field lists ([{ name | label, value }])', () => {
+    const body = {
+      form: 'Contact us',
+      fields: [
+        { label: 'Full Name', value: 'Sam Smith' },
+        { name: 'Email Address', value: 'sam@corp.com' },
+        { id: 'f3', label: 'Mobile Number', value: '08012345678' }
+      ]
+    };
+    expect(resolveLeadFields([body])).toMatchObject({
+      first_name: 'Sam',
+      last_name: 'Smith',
+      email: 'sam@corp.com',
+      phone: '08012345678'
+    });
+    expect(resolveLeadFields([[{ name: 'email', value: 'top@list.io' }]]).email).toBe('top@list.io');
+  });
+
   it('finds an email in any field as a last resort', () => {
     expect(resolveLeadFields([{ contact: 'reach me at Sam@Corp.com' }]).email).toBe('sam@corp.com');
   });

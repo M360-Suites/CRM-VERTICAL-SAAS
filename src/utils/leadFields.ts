@@ -31,7 +31,16 @@ const isPhoneKey = (key: string): boolean =>
   key === 'number' ||
   key === 'msisdn';
 
-const toText = (value: unknown): string | undefined => {
+/** Form builders often wrap a field as { value, type, title } (e.g. Elementor's fields[email][value]) */
+const VALUE_KEYS = ['value', 'answer', 'text'];
+const unwrap = (value: unknown): unknown => {
+  if (!isPlainObject(value)) return value;
+  const key = VALUE_KEYS.find((k) => k in value);
+  return key ? value[key] : value;
+};
+
+const toText = (raw: unknown): string | undefined => {
+  const value = unwrap(raw);
   if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -74,6 +83,33 @@ const cleanPhone = (value: unknown): string | undefined => {
 const PHONE_LIKE = /^(\+|0)[\d\s().\-\/]{6,}$/;
 const NON_PHONE_KEYS = ['value', 'budget', 'amount', 'price', 'dealvalue', 'estimatedvalue', 'zip', 'zipcode', 'postcode', 'postalcode', 'id', 'key'];
 
+/** Keys that name a field inside a field-list entry like { name: 'email', value: 'a@b.io' } */
+const FIELD_NAME_KEYS = ['name', 'label', 'key', 'id', 'field', 'title'];
+
+/**
+ * Turn a field list ([{ name: 'email', value: 'a@b.io' }, { label: 'Phone', value: '...' }], as sent by
+ * Webflow, Tally, Typeform-style webhooks and many custom forms) into { email: 'a@b.io', Phone: '...' }.
+ * Returns undefined when the array isn't such a list.
+ */
+const fieldListToObject = (list: unknown): Source | undefined => {
+  if (!Array.isArray(list)) return undefined;
+  const out: Source = {};
+  for (const item of list) {
+    if (!isPlainObject(item)) continue;
+    const valueKey = VALUE_KEYS.find((k) => k in item);
+    if (!valueKey) continue;
+    // Prefer a key that names the field by meaning (name/label) over an opaque id
+    for (const nameKey of FIELD_NAME_KEYS) {
+      const name = toText(item[nameKey]);
+      if (name && !(name in out)) {
+        out[name] = item[valueKey];
+        break;
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
 export interface ResolvedLeadFields {
   first_name?: string;
   last_name?: string;
@@ -87,10 +123,13 @@ export interface ResolvedLeadFields {
  * @param sources - objects to search in priority order, e.g. the request body then its customFields
  */
 export const resolveLeadFields = (sources: unknown[]): ResolvedLeadFields => {
-  const direct = sources.filter(isPlainObject);
-  // Fields can also arrive one level down, e.g. { fields: { phone } } or { data: { phone } }
-  const nested = direct.flatMap((source) => Object.values(source).filter(isPlainObject))
-    .filter((obj) => !direct.includes(obj));
+  const asObject = (value: unknown): Source | undefined => (isPlainObject(value) ? value : fieldListToObject(value));
+  const direct = sources.map(asObject).filter((obj): obj is Source => !!obj);
+  // Fields can also arrive one level down, e.g. { fields: { phone } }, { data: { phone } }
+  // or a field list { fields: [{ name: 'phone', value: '...' }] }
+  const nested = direct
+    .flatMap((source) => Object.values(source).map(asObject))
+    .filter((obj): obj is Source => !!obj && !direct.includes(obj));
   const objects = [...direct, ...nested];
   const usedKeys = new Set<string>();
 
@@ -114,7 +153,8 @@ export const resolveLeadFields = (sources: unknown[]): ResolvedLeadFields => {
   // Last resort: any string field that holds an email address
   if (!email) {
     for (const source of objects) {
-      for (const value of Object.values(source)) {
+      for (const raw of Object.values(source)) {
+        const value = unwrap(raw);
         const match = typeof value === 'string' ? value.match(EMAIL_IN_TEXT) : null;
         if (match && EMAIL_PATTERN.test(match[0])) {
           email = match[0].toLowerCase();
@@ -130,7 +170,10 @@ export const resolveLeadFields = (sources: unknown[]): ResolvedLeadFields => {
   if (!phone) {
     phone = find(
       (key) => !NON_PHONE_KEYS.includes(key) && !isEmailKey(key),
-      (value) => (typeof value === 'string' && PHONE_LIKE.test(value.trim()) ? cleanPhone(value) : undefined)
+      (raw) => {
+        const value = unwrap(raw);
+        return typeof value === 'string' && PHONE_LIKE.test(value.trim()) ? cleanPhone(value) : undefined;
+      }
     );
   }
 

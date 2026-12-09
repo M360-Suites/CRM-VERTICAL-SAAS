@@ -181,7 +181,7 @@ router.post('/', authorize('admin', 'sales_manager', 'sales_rep'), createDeal);
  *                   by email then phone; repeated rows share one new contact. Invalid emails/phones fail the row.
  *     responses:
  *       200:
- *         description: Deals imported. Returns imported count, failed count, custom_columns and per-row errors (plus contacts_created when create_contacts is true).
+ *         description: Deals imported. Returns imported count, failed count, custom_columns and per-row errors (plus contacts_created when create_contacts is true), and triggers: { queued, skipped, skipped_reasons: [{ reason, count }], summary } for the email triggers the imported deals fired. Skipped runs are still recorded in run history.
  *       400:
  *         description: Missing or empty CSV file
  */

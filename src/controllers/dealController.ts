@@ -996,6 +996,38 @@ type ImportStage = {
 
 type ImportContact = { _id: mongoose.Types.ObjectId; email?: string; phone?: string; company_id?: mongoose.Types.ObjectId };
 
+/** How many imported deals queue their email triggers at once */
+const TRIGGER_QUEUE_BATCH = 25;
+
+/**
+ * Email-trigger outcome of an import, e.g.
+ * { queued: 0, skipped: 12, skipped_reasons: [{ reason: 'Deal has no contact email', count: 12 }],
+ *   summary: '12 deals imported, 12 emails skipped: Deal has no contact email' }
+ */
+const summarizeImportTriggers = (imported: number, result: { queued: number; skipped: string[] }) => {
+  const counts = new Map<string, number>();
+  for (const reason of result.skipped) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  const skippedReasons = [...counts].map(([reason, count]) => ({ reason, count }));
+
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const parts = [`${plural(imported, 'deal')} imported`];
+  if (result.queued > 0) parts.push(`${plural(result.queued, 'email')} queued`);
+  if (skippedReasons.length > 0) {
+    parts.push(
+      `${plural(result.skipped.length, 'email')} skipped: ${skippedReasons
+        .map(({ reason, count }) => (skippedReasons.length > 1 ? `${reason} (${count})` : reason))
+        .join(', ')}`
+    );
+  }
+
+  return {
+    queued: result.queued,
+    skipped: result.skipped.length,
+    skipped_reasons: skippedReasons,
+    summary: parts.join(', ')
+  };
+};
+
 /**
  * Bulk import deals (pipeline leads) from CSV
  * `title` is required; `value` accepts formats like "5000", "$5,000" or "5k" and defaults to 0.
@@ -1280,20 +1312,31 @@ export const bulkImportDeals = async (req: AuthRequest, res: Response): Promise<
     if (contactsToCreate.length > 0) await Contact.insertMany(contactsToCreate);
 
     let imported = 0;
+    const triggerResult = { queued: 0, skipped: [] as string[] };
     if (validDeals.length > 0) {
       const created = await Deal.insertMany(validDeals);
       imported = created.length;
 
       // Imported deals fire the same email triggers as deals created in the UI.
-      // Not awaited so a large import isn't slowed down; queueDealTriggers logs its own
-      // errors, and the catch makes sure a queueing failure can never fail the import.
-      for (const deal of created) {
-        queueDealTriggers({
-          organizationId,
-          dealId: deal._id as mongoose.Types.ObjectId,
-          stageId: deal.stage_id as mongoose.Types.ObjectId | undefined,
-          isNew: true
-        }).catch(() => undefined);
+      // Awaited (in batches) so the response can say which emails were skipped and why;
+      // queueDealTriggers logs its own errors, and the catch makes sure a queueing
+      // failure can never fail the import.
+      for (let start = 0; start < created.length; start += TRIGGER_QUEUE_BATCH) {
+        const results = await Promise.all(
+          created.slice(start, start + TRIGGER_QUEUE_BATCH).map((deal) =>
+            queueDealTriggers({
+              organizationId,
+              dealId: deal._id as mongoose.Types.ObjectId,
+              stageId: deal.stage_id as mongoose.Types.ObjectId | undefined,
+              isNew: true
+            }).catch(() => undefined)
+          )
+        );
+        for (const result of results) {
+          if (!result) continue;
+          triggerResult.queued += result.queued;
+          triggerResult.skipped.push(...result.skipped);
+        }
       }
 
       if (ownerId) {
@@ -1319,7 +1362,8 @@ export const bulkImportDeals = async (req: AuthRequest, res: Response): Promise<
         ...(createContacts ? { contacts_created: contactsToCreate.length } : {}),
         custom_columns,
         errors: errors.length > 0 ? errors : undefined,
-        duplicates: duplicates.length > 0 ? duplicates : undefined
+        duplicates: duplicates.length > 0 ? duplicates : undefined,
+        triggers: summarizeImportTriggers(imported, triggerResult)
       }
     });
   } catch (error) {

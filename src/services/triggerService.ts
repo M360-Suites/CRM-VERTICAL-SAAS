@@ -10,6 +10,8 @@ import { EmailTrigger, type IEmailTrigger, type TriggerEvent } from '../models/E
 import { TriggerRun, type ITriggerRun } from '../models/TriggerRun';
 import { EmailTemplate } from '../models/EmailTemplate';
 import { Deal } from '../models/Deal';
+import { Contact } from '../models/Contact';
+import { User } from '../models/User';
 import { PipelineStage } from '../models/Pipeline';
 import { Organization } from '../models/Organization';
 import { logger } from '../config/logger';
@@ -26,6 +28,30 @@ export interface DealTriggerEvent {
   /** True when the deal was just created */
   isNew?: boolean;
 }
+
+/** What queueDealTriggers did: runs queued, and runs already known to be skipped at send time (one reason each) */
+export interface TriggerQueueResult {
+  queued: number;
+  skipped: string[];
+}
+
+type RecipientContact = { email?: string; email_opt_out?: boolean } | null | undefined;
+type RecipientOwner = { email?: string } | null | undefined;
+
+/**
+ * Why a run for this recipient would be skipped, or undefined when it can be sent.
+ * Shared by queueing (to report skips up front) and sending (to actually skip).
+ */
+const recipientSkipReason = (
+  recipient: IEmailTrigger['recipient'] | undefined,
+  contact: RecipientContact,
+  owner: RecipientOwner
+): string | undefined => {
+  if (recipient === 'deal_owner') return owner?.email ? undefined : 'Deal has no owner email';
+  if (!contact || !contact.email) return 'Deal has no contact email';
+  if (contact.email_opt_out) return 'Contact has unsubscribed';
+  return undefined;
+};
 
 const isDuplicateKeyError = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && (error as { code?: number }).code === 11000;
@@ -44,8 +70,13 @@ const triggerMatches = (
 /**
  * Queue trigger runs for a deal event. Never throws — a trigger problem must
  * not fail the deal update that caused it.
+ *
+ * Runs whose recipient has no usable email are still queued (a contact may be linked
+ * before a delayed run is due, and run history should show them), but they are
+ * reported as skipped with the reason the sender will give.
  */
-export const queueDealTriggers = async (event: DealTriggerEvent): Promise<void> => {
+export const queueDealTriggers = async (event: DealTriggerEvent): Promise<TriggerQueueResult> => {
+  const result: TriggerQueueResult = { queued: 0, skipped: [] };
   try {
     const organizationId = new mongoose.Types.ObjectId(String(event.organizationId));
     const dealId = new mongoose.Types.ObjectId(String(event.dealId));
@@ -63,20 +94,33 @@ export const queueDealTriggers = async (event: DealTriggerEvent): Promise<void> 
       if (stage.is_won) events.push('deal.won');
       if (stage.is_lost) events.push('deal.lost');
     }
-    if (events.length === 0) return;
+    if (events.length === 0) return result;
 
     const triggers = await EmailTrigger.find({ organization_id: organizationId, is_active: true, event: { $in: events } })
-      .select('_id event stage_id pipeline_id min_deal_value delay_minutes')
+      .select('_id event stage_id pipeline_id min_deal_value delay_minutes recipient')
       .lean();
-    if (triggers.length === 0) return;
+    if (triggers.length === 0) return result;
 
-    const deal = await Deal.findOne({ _id: dealId, organization_id: organizationId }).select('value').lean();
-    if (!deal) return;
+    const deal = await Deal.findOne({ _id: dealId, organization_id: organizationId })
+      .select('value contact_id owner_id')
+      .lean();
+    if (!deal) return result;
+
+    const matching = triggers.filter((trigger) => triggerMatches(trigger, stage, deal.value));
+    if (matching.length === 0) return result;
+
+    // Recipients are looked up once, and only when a matching trigger needs them
+    const needsContact = matching.some((trigger) => trigger.recipient !== 'deal_owner');
+    const needsOwner = matching.some((trigger) => trigger.recipient === 'deal_owner');
+    const [contact, owner] = await Promise.all([
+      needsContact && deal.contact_id
+        ? Contact.findOne({ _id: deal.contact_id, organization_id: organizationId }).select('email email_opt_out').lean()
+        : Promise.resolve(null),
+      needsOwner && deal.owner_id ? User.findById(deal.owner_id).select('email').lean() : Promise.resolve(null)
+    ]);
 
     const now = Date.now();
-    for (const trigger of triggers) {
-      if (!triggerMatches(trigger, stage, deal.value)) continue;
-
+    for (const trigger of matching) {
       try {
         await TriggerRun.create({
           organization_id: organizationId,
@@ -89,12 +133,18 @@ export const queueDealTriggers = async (event: DealTriggerEvent): Promise<void> 
           send_at: new Date(now + (trigger.delay_minutes || 0) * 60_000)
         });
       } catch (error) {
+        // Already queued by an earlier event: not counted again
         if (!isDuplicateKeyError(error)) throw error;
+        continue;
       }
+      const skipReason = recipientSkipReason(trigger.recipient, contact, owner);
+      if (skipReason) result.skipped.push(skipReason);
+      else result.queued += 1;
     }
   } catch (error) {
     logger.error({ err: error, dealId: String(event.dealId) }, 'Failed to queue email triggers');
   }
+  return result;
 };
 
 type PopulatedDeal = {
@@ -161,15 +211,15 @@ export const processTriggerRun = async (run: ITriggerRun): Promise<RunOutcome> =
     let to: string | undefined;
     let unsubscribeUrl: string | undefined;
 
+    const skipReason = recipientSkipReason(trigger.recipient, contact, deal.owner_id);
+    if (skipReason) return skip(skipReason);
     if (trigger.recipient === 'deal_owner') {
       to = deal.owner_id?.email;
-      if (!to) return skip('Deal has no owner email');
     } else {
       to = contact?.email;
-      if (!contact || !to) return skip('Deal has no contact email');
-      if (contact.email_opt_out) return skip('Contact has unsubscribed');
-      unsubscribeUrl = buildUnsubscribeUrl(String(contact._id));
+      unsubscribeUrl = buildUnsubscribeUrl(String(contact?._id));
     }
+    if (!to) return skip(trigger.recipient === 'deal_owner' ? 'Deal has no owner email' : 'Deal has no contact email');
 
     const organization = await Organization.findById(run.organization_id).select('name').lean();
     const rendered = renderEmail(template, {

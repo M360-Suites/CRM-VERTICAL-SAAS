@@ -346,6 +346,27 @@ describe('POST /deals/bulk-import', () => {
     });
   });
 
+  it('reports queued and skipped trigger emails in the import response', async () => {
+    (queueDealTriggers as jest.Mock)
+      .mockResolvedValueOnce({ queued: 0, skipped: ['Deal has no contact email'] })
+      .mockResolvedValueOnce({ queued: 0, skipped: ['Deal has no contact email'] })
+      .mockResolvedValueOnce({ queued: 1, skipped: [] });
+
+    const response = await upload('/deals/bulk-import', 'title,contact_email\nA,a@x.io\nB,b@x.io\nC,\n');
+
+    expect(response.status).toBe(200);
+    expect(response.body.message).toBe('Deals imported successfully');
+    expect(response.body.data).toMatchObject({
+      imported: 3,
+      triggers: {
+        queued: 1,
+        skipped: 2,
+        skipped_reasons: [{ reason: 'Deal has no contact email', count: 2 }],
+        summary: '3 deals imported, 1 email queued, 2 emails skipped: Deal has no contact email'
+      }
+    });
+  });
+
   it('still imports successfully when queueing triggers fails', async () => {
     (queueDealTriggers as jest.Mock).mockRejectedValueOnce(new Error('queue down'));
 

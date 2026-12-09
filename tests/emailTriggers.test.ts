@@ -76,12 +76,30 @@ describe('queueDealTriggers', () => {
     dealModel.findOne.mockReturnValue(lean({ value: 0 }));
     runModel.create.mockRejectedValueOnce(Object.assign(new Error('dup'), { code: 11000 }));
 
-    await expect(queueDealTriggers({ organizationId: orgId, dealId, stageId })).resolves.toBeUndefined();
+    await expect(queueDealTriggers({ organizationId: orgId, dealId, stageId })).resolves.toEqual({ queued: 0, skipped: [] });
 
     stageModel.findOne.mockImplementation(() => {
       throw new Error('db down');
     });
-    await expect(queueDealTriggers({ organizationId: orgId, dealId, stageId })).resolves.toBeUndefined();
+    await expect(queueDealTriggers({ organizationId: orgId, dealId, stageId })).resolves.toEqual({ queued: 0, skipped: [] });
+  });
+
+  it('reports runs that will be skipped because the deal has no contact or owner email', async () => {
+    stageModel.findOne.mockReturnValue(lean({ _id: stageId, pipeline_id: pipelineId, is_won: false, is_lost: false }));
+    triggerModel.find.mockReturnValue(
+      lean([
+        { _id: new mongoose.Types.ObjectId(), event: 'deal.created', recipient: 'contact' },
+        { _id: new mongoose.Types.ObjectId(), event: 'deal.created', recipient: 'deal_owner' }
+      ])
+    );
+    // Imported deal whose CSV email matched no contact: no contact_id, no owner
+    dealModel.findOne.mockReturnValue(lean({ value: 100 }));
+
+    const result = await queueDealTriggers({ organizationId: orgId, dealId, stageId, isNew: true });
+
+    // Runs are still queued so run history shows the skip
+    expect(runModel.create).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({ queued: 0, skipped: ['Deal has no contact email', 'Deal has no owner email'] });
   });
 });
 

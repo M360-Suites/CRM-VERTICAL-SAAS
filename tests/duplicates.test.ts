@@ -30,12 +30,13 @@ jest.mock('../src/models/Deal', () => {
 });
 jest.mock('../src/models/Company', () => ({ Company: { exists: jest.fn() } }));
 jest.mock('../src/models/Activity', () => ({ Activity: { create: jest.fn() } }));
-jest.mock('../src/models/Pipeline', () => ({ Pipeline: {}, PipelineStage: { exists: jest.fn(), findOne: jest.fn() } }));
+jest.mock('../src/models/Pipeline', () => ({ Pipeline: { findOne: jest.fn() }, PipelineStage: { exists: jest.fn(), findOne: jest.fn() } }));
 
 import contactRoutes from '../src/routes/contactRoutes';
 import dealRoutes from '../src/routes/dealRoutes';
 import { Contact } from '../src/models/Contact';
 import { Deal } from '../src/models/Deal';
+import { Pipeline } from '../src/models/Pipeline';
 
 const app = express();
 app.use(express.json());
@@ -56,6 +57,8 @@ const DealMock = Deal as unknown as jest.Mock & { findOne: jest.Mock; findOneAnd
 
 beforeEach(() => {
   jest.clearAllMocks();
+  // No default pipeline → a deal created without stage_id stays stage-less
+  (Pipeline.findOne as jest.Mock).mockReturnValue(query(null));
 });
 
 describe('contact duplicates', () => {

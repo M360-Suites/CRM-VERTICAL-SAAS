@@ -12,6 +12,7 @@ import { parseLeadValue } from '../utils/leadValue';
 import { emitDealStageChanged } from '../services/socketService';
 import { queueDealTriggers } from '../services/triggerService';
 import { assignDealOwner } from '../services/dealAssignmentService';
+import { resolveDealContact } from '../services/dealContactService';
 import { handleError } from '../utils/errorHandler';
 import { dealKey, emailKey, findDuplicateDeal, isTruthyFlag, loadExistingDealKeys, phoneKey } from '../utils/duplicates';
 import type { DuplicateDeal } from '../utils/duplicates';
@@ -182,9 +183,21 @@ interface CreateDealBody {
   industry?: string;
   company_id?: string;
   contact_id?: string;
+  /** New or existing person (matched by email/phone) to link when contact_id is not sent */
+  contact?: unknown;
   /** Skip the duplicate check */
   allow_duplicate?: boolean;
 }
+
+/** First stage of the org's default pipeline — where a deal lands when no stage is given */
+const findDefaultFirstStage = async (organizationId: mongoose.Types.ObjectId) => {
+  const pipeline = await Pipeline.findOne({ organization_id: organizationId, is_default: true }).select('_id').lean();
+  if (!pipeline) return null;
+  return PipelineStage.findOne({ pipeline_id: pipeline._id, organization_id: organizationId })
+    .sort({ order: 1 })
+    .select('_id is_won is_lost')
+    .lean();
+};
 
 export const createDeal = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -198,6 +211,7 @@ export const createDeal = async (req: AuthRequest, res: Response): Promise<void>
       industry,
       company_id,
       contact_id,
+      contact: inlineContact,
       allow_duplicate
     } = req.body as CreateDealBody;
 
@@ -220,7 +234,7 @@ export const createDeal = async (req: AuthRequest, res: Response): Promise<void>
     const [stage, companyExists, contact] = await Promise.all([
       stage_id
         ? PipelineStage.findOne({ _id: stage_id, organization_id: organizationId }).select('is_won is_lost').lean()
-        : Promise.resolve(null),
+        : findDefaultFirstStage(organizationId),
       company_id ? Company.exists({ _id: company_id, organization_id: organizationId }) : Promise.resolve(true),
       contact_id
         ? Contact.findOne({ _id: contact_id, organization_id: organizationId }).select('company_id').lean()
@@ -251,11 +265,28 @@ export const createDeal = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    // No contact_id → an inline `contact` can create (or reuse, by email/phone) the person
+    let linkedContact: { _id: mongoose.Types.ObjectId; company_id?: mongoose.Types.ObjectId | null } | null =
+      contact ? { _id: contact._id as mongoose.Types.ObjectId, company_id: contact.company_id } : null;
+    if (!contact_id && inlineContact !== undefined) {
+      const contactResult = await resolveDealContact(organizationId, {
+        contact: inlineContact,
+        owner_id: req.user?.id ? new mongoose.Types.ObjectId(req.user.id) : undefined,
+        company_id
+      });
+      if (!contactResult.ok) {
+        res.status(contactResult.status).json({ status: false, message: contactResult.message });
+        return;
+      }
+      linkedContact = contactResult.contact;
+    }
+    const linkedContactId = linkedContact ? String(linkedContact._id) : undefined;
+
     // A deal attached only to a contact still belongs to that contact's company
-    const resolvedCompanyId = company_id || (contact?.company_id ? String(contact.company_id) : undefined);
+    const resolvedCompanyId = company_id || (linkedContact?.company_id ? String(linkedContact.company_id) : undefined);
 
     if (!isTruthyFlag(allow_duplicate)) {
-      const duplicate = await findDuplicateDeal(organizationId, { title, contact_id, company_id });
+      const duplicate = await findDuplicateDeal(organizationId, { title, contact_id: linkedContactId, company_id });
       if (duplicate) return duplicateDealResponse(res, duplicate);
     }
 
@@ -264,21 +295,24 @@ export const createDeal = async (req: AuthRequest, res: Response): Promise<void>
       value,
       currency,
       expected_close_date: expected_close_date ? new Date(expected_close_date) : undefined,
-      stage_id: stage_id ? new mongoose.Types.ObjectId(stage_id) : undefined,
-      stage_changed_at: stage_id ? new Date() : undefined,
+      // No stage_id → first stage of the default pipeline, so it shows on the board
+      // and "deal entered stage" automations can match it
+      stage_id: stage?._id,
+      stage_changed_at: stage ? new Date() : undefined,
       // Creating a deal straight into a Won/Lost stage must close it, or it
       // never counts toward won revenue
       status: stage?.is_won ? 'won' : stage?.is_lost ? 'lost' : 'open',
       source,
       industry,
       company_id: resolvedCompanyId ? new mongoose.Types.ObjectId(resolvedCompanyId) : undefined,
-      contact_id: contact_id ? new mongoose.Types.ObjectId(contact_id) : undefined,
+      contact_id: linkedContactId ? new mongoose.Types.ObjectId(linkedContactId) : undefined,
       owner_id: req.user?.id ? new mongoose.Types.ObjectId(req.user.id) : undefined,
       organization_id: organizationId
     });
 
     await deal.save();
-    void queueDealTriggers({ organizationId, dealId: deal._id, stageId: stage_id, isNew: true });
+    // Awaited so the response can say which automation emails were queued or skipped (and why)
+    const automations = await queueDealTriggers({ organizationId, dealId: deal._id, stageId: stage?._id, isNew: true });
 
     const populatedDeal = await Deal.findOne({ _id: deal._id, organization_id: organizationId })
       .populate('stage_id', 'name order is_won is_lost')
@@ -296,7 +330,7 @@ export const createDeal = async (req: AuthRequest, res: Response): Promise<void>
       });
     }
 
-    res.status(201).json({ status: true, message: 'Deal created successfully', data: populatedDeal });
+    res.status(201).json({ status: true, message: 'Deal created successfully', data: populatedDeal, automations });
   } catch (error) {
     handleError(res, error, 'Failed to create deal');
   }

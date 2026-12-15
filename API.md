@@ -709,11 +709,21 @@ All pipeline routes require authentication and are available under `/pipeline`.
   "value": 10000,
   "source": "LinkedIn",
   "industry": "Finance",
-  "stage_id": "stage_id"
+  "stage_id": "stage_id",
+  "contact": { "full_name": "Ada Lovelace", "email": "ada@example.com" }
 }
 ```
 
 If `stage_id` is missing, the deal is placed in the first stage.
+
+**Linking the person (needed for automations):** send `contact_id` for an existing contact, or `contact`
+(`first_name`, `last_name` or `full_name`, `email`, `phone`). A contact with the same email/phone is reused,
+otherwise a new one is created. Automations that email "the deal's contact" only send when the deal has a
+contact with an email. `PATCH /pipeline/deals/:dealId` accepts the same fields (`contact_id: null` unlinks).
+`POST /deals` accepts `contact` too, and without `stage_id` puts the deal in the first stage of the default pipeline.
+
+The response includes `automations: { queued, skipped }`; each skipped entry is the reason
+(e.g. `"Deal has no contact email"`). Past runs and their skip reasons are listed at `GET /email-triggers/runs`.
 
 #### PATCH /pipeline/deals/:dealId/stage
 **Request Body:**

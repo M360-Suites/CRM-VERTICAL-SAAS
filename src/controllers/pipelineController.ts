@@ -9,6 +9,7 @@ import { ApiResponse, AuthRequest } from '../types';
 import { canViewDeal, dealScope, requireOrganization } from '../utils/tenant';
 import { emitDealStageChanged } from '../services/socketService';
 import { queueDealTriggers } from '../services/triggerService';
+import { resolveDealContact } from '../services/dealContactService';
 import { handleError } from '../utils/errorHandler';
 import { findDuplicateDeal, isTruthyFlag } from '../utils/duplicates';
 
@@ -88,6 +89,7 @@ const formatDeal = (deal: {
   industry?: string;
   stage_id?: unknown;
   company_id?: unknown;
+  contact_id?: unknown;
   stage_changed_at?: Date;
   custom_fields?: Record<string, unknown>;
   created_at?: Date;
@@ -96,6 +98,10 @@ const formatDeal = (deal: {
   const company =
     typeof deal.company_id === 'object' && deal.company_id && '_id' in deal.company_id
       ? deal.company_id as { _id: unknown; name?: string }
+      : null;
+  const contact =
+    typeof deal.contact_id === 'object' && deal.contact_id && '_id' in deal.contact_id
+      ? deal.contact_id as { _id: unknown; first_name?: string; last_name?: string; email?: string; phone?: string }
       : null;
 
   return {
@@ -113,6 +119,15 @@ const formatDeal = (deal: {
       ? {
           id: company._id,
           name: company.name
+        }
+      : null,
+    contact: contact
+      ? {
+          id: contact._id,
+          first_name: contact.first_name,
+          last_name: contact.last_name,
+          email: contact.email,
+          phone: contact.phone
         }
       : null,
     stage_changed_at: deal.stage_changed_at,
@@ -143,6 +158,7 @@ export const getPipeline = async (req: AuthRequest, res: Response): Promise<void
     const [deals, teamMembers] = await Promise.all([
       Deal.find({ organization_id: organizationId, stage_id: { $in: stageIds }, ...dealScope(req) })
         .populate('company_id', 'name')
+        .populate('contact_id', 'first_name last_name email phone')
         .sort({ created_at: -1 })
         .lean(),
       User.find({ organization_id: organizationId, is_active: true })
@@ -229,6 +245,7 @@ export const getPipelineDeals = async (req: AuthRequest, res: Response): Promise
       ...dealScope(req)
     })
       .populate('company_id', 'name')
+      .populate('contact_id', 'first_name last_name email phone')
       .sort({ created_at: -1 })
       .lean();
 
@@ -249,6 +266,10 @@ interface DealBody {
   industry?: string;
   stage_id?: string;
   company_id?: string | null;
+  /** Existing contact to link; null unlinks (update only) */
+  contact_id?: string | null;
+  /** New or existing person (matched by email/phone) to link instead of contact_id */
+  contact?: unknown;
   allow_duplicate?: boolean;
 }
 
@@ -304,8 +325,25 @@ export const createPipelineDeal = async (req: AuthRequest, res: Response): Promi
       }
     }
 
+    const contactResult = await resolveDealContact(organizationId, {
+      contact_id: body.contact_id,
+      contact: body.contact,
+      owner_id: req.user?.id ? toObjectId(req.user.id) : undefined,
+      company_id: body.company_id
+    });
+    if (!contactResult.ok) {
+      res.status(contactResult.status).json({ status: false, message: contactResult.message });
+      return;
+    }
+    const linkedContact = contactResult.contact;
+    const companyId = body.company_id || (linkedContact?.company_id ? String(linkedContact.company_id) : undefined);
+
     if (!isTruthyFlag(body.allow_duplicate)) {
-      const duplicate = await findDuplicateDeal(organizationId, { title, company_id: body.company_id });
+      const duplicate = await findDuplicateDeal(organizationId, {
+        title,
+        company_id: companyId,
+        contact_id: linkedContact ? String(linkedContact._id) : undefined
+      });
       if (duplicate) {
         res.status(409).json({
           status: false,
@@ -324,16 +362,24 @@ export const createPipelineDeal = async (req: AuthRequest, res: Response): Promi
       industry: body.industry,
       stage_id: stageId,
       status: initialStatus,
-      company_id: body.company_id ? toObjectId(body.company_id) : undefined,
+      company_id: companyId ? toObjectId(companyId) : undefined,
+      contact_id: linkedContact?._id,
       owner_id: req.user?.id ? toObjectId(req.user.id) : undefined,
       organization_id: organizationId,
       stage_changed_at: new Date()
     });
 
-    void queueDealTriggers({ organizationId, dealId: deal._id, stageId, isNew: true });
+    // Awaited so the response can say which automation emails were queued or skipped (and why)
+    const automations = await queueDealTriggers({ organizationId, dealId: deal._id, stageId, isNew: true });
 
-    const populatedDeal = await Deal.findById(deal._id).populate('company_id', 'name').lean();
-    res.status(201).json({ status: true, message: 'Pipeline deal created successfully', data: populatedDeal ? formatDeal(populatedDeal) : deal });
+    const populatedDeal = await Deal.findById(deal._id).populate('company_id', 'name')
+        .populate('contact_id', 'first_name last_name email phone').lean();
+    res.status(201).json({
+      status: true,
+      message: 'Pipeline deal created successfully',
+      data: populatedDeal ? formatDeal(populatedDeal) : deal,
+      automations
+    });
   } catch (error) {
     handleError(res, error, 'Failed to create pipeline deal');
   }
@@ -392,6 +438,22 @@ export const updatePipelineDeal = async (req: AuthRequest, res: Response): Promi
       update.company_id = body.company_id ? toObjectId(body.company_id) : null;
     }
 
+    if (body.contact_id === null && body.contact === undefined) {
+      update.contact_id = null;
+    } else if (body.contact_id !== undefined || body.contact !== undefined) {
+      const contactResult = await resolveDealContact(organizationId, {
+        contact_id: body.contact_id,
+        contact: body.contact,
+        owner_id: req.user?.id ? toObjectId(req.user.id) : undefined,
+        company_id: body.company_id
+      });
+      if (!contactResult.ok) {
+        res.status(contactResult.status).json({ message: contactResult.message });
+        return;
+      }
+      if (contactResult.contact) update.contact_id = contactResult.contact._id;
+    }
+
     if (body.stage_id !== undefined) {
       if (!isValidObjectId(body.stage_id)) {
         res.status(400).json({ message: 'Invalid stage_id' });
@@ -437,7 +499,8 @@ export const updatePipelineDeal = async (req: AuthRequest, res: Response): Promi
       { _id: dealId, organization_id: organizationId },
       { $set: update },
       { new: true, runValidators: true }
-    ).populate('company_id', 'name').lean();
+    ).populate('company_id', 'name')
+        .populate('contact_id', 'first_name last_name email phone').lean();
 
     if (deal && body.stage_id !== undefined) {
       void queueDealTriggers({ organizationId, dealId: deal._id, stageId: body.stage_id });
@@ -525,7 +588,8 @@ export const movePipelineDealStage = async (req: AuthRequest, res: Response): Pr
       { _id: dealId, organization_id: organizationId },
       { $set: updateFields },
       { new: true }
-    ).populate('company_id', 'name').lean();
+    ).populate('company_id', 'name')
+        .populate('contact_id', 'first_name last_name email phone').lean();
 
     if (req.user?.id) {
       emitDealStageChanged(organizationId.toString(), {

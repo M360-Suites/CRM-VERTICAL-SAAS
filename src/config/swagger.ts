@@ -414,10 +414,42 @@ const options: swaggerJsdoc.Options = {
                 name: { type: 'string' },
               },
             },
+            contact: {
+              type: 'object',
+              nullable: true,
+              description: 'The person this deal is for. Automations sent to "contact" email this person',
+              properties: {
+                id: { type: 'string' },
+                first_name: { type: 'string' },
+                last_name: { type: 'string' },
+                email: { type: 'string', nullable: true },
+                phone: { type: 'string', nullable: true },
+              },
+            },
             stage_changed_at: { type: 'string', format: 'date-time', nullable: true },
             custom_fields: { type: 'object', additionalProperties: true, description: 'Extra form inputs captured from the site as key-value pairs' },
             created_at: { type: 'string', format: 'date-time' },
             updated_at: { type: 'string', format: 'date-time' },
+          },
+        },
+        DealInlineContact: {
+          type: 'object',
+          description:
+            'Person to link to a deal typed in by hand. A contact with the same email or phone is reused; otherwise a new contact is created. Send at least a name, email or phone. Include an email so "email the contact" automations can reach them.',
+          properties: {
+            first_name: { type: 'string', example: 'Ada' },
+            last_name: { type: 'string', example: 'Lovelace' },
+            full_name: { type: 'string', description: 'Used when first_name/last_name are not sent', example: 'Ada Lovelace' },
+            email: { type: 'string', format: 'email', example: 'ada@example.com' },
+            phone: { type: 'string', example: '+2348012345678' },
+          },
+        },
+        DealAutomationResult: {
+          type: 'object',
+          description: 'Automation emails this deal set off. Skipped ones say why (e.g. "Deal has no contact email")',
+          properties: {
+            queued: { type: 'integer', example: 1 },
+            skipped: { type: 'array', items: { type: 'string' }, example: [] },
           },
         },
         PipelineStage: {

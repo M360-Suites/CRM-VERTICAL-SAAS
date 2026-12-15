@@ -180,9 +180,27 @@ router.delete('/stages/:stageId', authorize('admin', 'sales_manager'), deletePip
  *               company_id:
  *                 type: string
  *                 description: ID of the company to associate with this deal
+ *               contact_id:
+ *                 type: string
+ *                 description: ID of an existing contact to link (the person automations email)
+ *               contact:
+ *                 $ref: '#/components/schemas/DealInlineContact'
  *     responses:
  *       201:
  *         description: Pipeline deal created
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 status:
+ *                   type: boolean
+ *                 message:
+ *                   type: string
+ *                 data:
+ *                   $ref: '#/components/schemas/PipelineDeal'
+ *                 automations:
+ *                   $ref: '#/components/schemas/DealAutomationResult'
  */
 router.get('/deals', getPipelineDeals);
 router.post('/deals', authorize('admin', 'sales_manager', 'sales_rep'), createPipelineDeal);
@@ -223,6 +241,12 @@ router.post('/deals', authorize('admin', 'sales_manager', 'sales_rep'), createPi
  *                 type: string
  *                 nullable: true
  *                 description: ID of the company to associate, or null to remove
+ *               contact_id:
+ *                 type: string
+ *                 nullable: true
+ *                 description: ID of an existing contact to link, or null to unlink
+ *               contact:
+ *                 $ref: '#/components/schemas/DealInlineContact'
  *     responses:
  *       200:
  *         description: Pipeline deal updated

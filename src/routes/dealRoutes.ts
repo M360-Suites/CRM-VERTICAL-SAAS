@@ -126,7 +126,7 @@ router.get('/all', getAllDeals);
  *                 format: date
  *               stage_id:
  *                 type: string
- *                 description: ID of the pipeline stage
+ *                 description: ID of the pipeline stage. Defaults to the first stage of the default pipeline
  *               source:
  *                 type: string
  *               industry:
@@ -136,10 +136,14 @@ router.get('/all', getAllDeals);
  *                 description: ID of the company to associate
  *               contact_id:
  *                 type: string
- *                 description: ID of the contact to associate
+ *                 description: ID of the contact to associate (the person automations email)
+ *               contact:
+ *                 allOf:
+ *                   - $ref: '#/components/schemas/DealInlineContact'
+ *                 description: Used when contact_id is not sent
  *     responses:
  *       201:
- *         description: Deal created successfully
+ *         description: Deal created successfully. `automations` lists the automation emails queued or skipped
  */
 router.post('/', authorize('admin', 'sales_manager', 'sales_rep'), createDeal);
 
